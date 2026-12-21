@@ -1,0 +1,181 @@
+name: Deploy to production
+
+# Publishing pipeline, production side. Refuses to run at all without the
+# owner's recorded approval of the GitHub Environment `production` deploy
+# (required reviewer: the owner; self-review prevented) -- that approval
+# gate is enforced by GitHub itself once the `production` environment is
+# created with those settings; the exact `gh api` command for that is
+# prepared separately for a maintainer to run after independent review,
+# but is NOT executed by this workflow or anything in this repository.
+# Also refuses a digest that has not already been deployed to QA, and
+# refuses a build that leaked the QA hostname or a Disallow rule.
+# After a successful deploy, a smoke test runs; on failure it rolls back
+# automatically, exactly as deploy-qa.yml does.
+#
+# Started only by workflow_dispatch, with the input `digest`. See
+# deploy-qa.yml's own header comment for the full design notes shared by
+# both files (release archive location, BENCHMARK_REPO_TOKEN's real
+# meaning, the still-open Ceph endpoint/bucket variables, and the
+# BunnyCDN Edge Rules CSP/header assumption) -- not repeated verbatim here
+# to avoid the two files drifting out of sync in wording; the technical
+# facts are identical for both environments.
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "SHA-256 digest of the release to deploy (site-<digest>.tar.zst); must already be live on QA"
+        required: true
+        type: string
+
+permissions:
+  contents: write # to commit releases/live.json back to this repository only
+
+env:
+  PROD_BASE_URL: "https://benchmark.aspose.org"
+  QA_HOSTNAME: "benchmark-qa.aspose.org"
+  PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+
+jobs:
+  deploy-prod:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout (this repository only, to read/write releases/live.json)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Guard - required secret present
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.BENCHMARK_REPO_TOKEN }}" ]; then
+            echo "::error::secrets.BENCHMARK_REPO_TOKEN is not set on the production environment. See deploy-qa.yml's header comment for the concrete design."
+            exit 1
+          fi
+
+      - name: Guard - digest must already be live on QA
+        run: |
+          set -euo pipefail
+          if [ ! -f releases/live.json ]; then
+            echo "::error::releases/live.json does not exist yet -- no QA deploy has ever been recorded. Refusing to deploy to production."
+            exit 1
+          fi
+          QA_DIGEST="$(jq -r '.qa.digest // empty' releases/live.json)"
+          if [ "$QA_DIGEST" != "${{ inputs.digest }}" ]; then
+            echo "::error::digest ${{ inputs.digest }} is not the digest currently live on QA (QA is at '${QA_DIGEST}'). Refusing to deploy an un-staged digest to production."
+            exit 1
+          fi
+
+      - name: Fetch, verify and extract the release by digest
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/site"
+          RELEASE_JSON="$(curl -sL --fail \
+            -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${DIGEST}")"
+          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${DIGEST}"'.tar.zst") | .url')"
+          if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" = "null" ]; then
+            echo "::error::no release found for digest $DIGEST (expected tag release-$DIGEST on $PRIVATE_REPO)"
+            exit 1
+          fi
+          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
+          ACTUAL="$(sha256sum "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$DIGEST" ]; then
+            echo "::error::digest mismatch: input=$DIGEST actual=$ACTUAL -- refusing to deploy"
+            exit 1
+          fi
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/release/site.tar.zst" -C "$RUNNER_TEMP/site"
+          echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
+
+      - name: Guard - build must contain no QA hostname and no Disallow rule
+        run: |
+          set -euo pipefail
+          QA_HITS="$RUNNER_TEMP/qa-hostname-hits.txt"
+          DISALLOW_HITS="$RUNNER_TEMP/disallow-hits.txt"
+          if grep -R -l "${QA_HOSTNAME}" "$SITE_DIR" >"$QA_HITS" 2>/dev/null; then
+            echo "::error::the QA hostname (${QA_HOSTNAME}) appears in this build -- refusing to deploy to production. Files: $(cat "$QA_HITS" | tr '\n' ' ')"
+            exit 1
+          fi
+          if grep -R -l "Disallow: /" "$SITE_DIR" >"$DISALLOW_HITS" 2>/dev/null; then
+            echo "::error::a Disallow rule is already baked into this build -- refusing to deploy to production. Files: $(cat "$DISALLOW_HITS" | tr '\n' ' ')"
+            exit 1
+          fi
+
+      - name: Record the currently-live production digest, before overwriting it
+        run: |
+          set -euo pipefail
+          PREVIOUS="$(jq -r '.production.digest // empty' releases/live.json)"
+          echo "PREVIOUS_PROD_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
+
+      - name: Sync to the production Ceph bucket, with delete (no file-content logging)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "${{ vars.CEPH_PROD_BUCKET }}" ]; then
+            echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_PROD_BUCKET are not set on the production environment."
+            exit 1
+          fi
+          aws s3 sync "$SITE_DIR" "s3://${{ vars.CEPH_PROD_BUCKET }}" \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
+
+      - name: Smoke test (home page + 3 pages)
+        id: smoke
+        run: |
+          set -euo pipefail
+          FAILED=0
+          for p in "/" "/benchmarks/" "/about/" "/sitemap.xml"; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "${PROD_BASE_URL}${p}")"
+            echo "GET ${p} -> HTTP ${code}"
+            if [ "$code" != "200" ]; then FAILED=1; fi
+          done
+          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+
+      - name: Auto-rollback on smoke-test failure
+        if: steps.smoke.outputs.failed == '1'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::error::smoke test failed for digest ${{ inputs.digest }} -- rolling back production"
+          if [ -z "${PREVIOUS_PROD_DIGEST:-}" ]; then
+            echo "::error::no previous production digest recorded; nothing to roll back to. Bucket is left as-is (broken); manual intervention required."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/rollback" "$RUNNER_TEMP/rollback-site"
+          RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${PREVIOUS_PROD_DIGEST}")"
+          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${PREVIOUS_PROD_DIGEST}"'.tar.zst") | .url')"
+          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/rollback/site.tar.zst"
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/rollback/site.tar.zst" -C "$RUNNER_TEMP/rollback-site"
+          aws s3 sync "$RUNNER_TEMP/rollback-site" "s3://${{ vars.CEPH_PROD_BUCKET }}" \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
+          exit 1
+
+      - name: Record the new live digest in releases/live.json
+        if: steps.smoke.outputs.failed == '0'
+        run: |
+          set -euo pipefail
+          CURRENT="$(cat releases/live.json)"
+          echo "$CURRENT" | jq \
+            --arg digest "${{ inputs.digest }}" \
+            --arg previous "${PREVIOUS_PROD_DIGEST}" \
+            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '.production.digest = $digest | .production.previous = ($previous | select(length > 0)) | .production.deployed_at = $deployed_at | .production.run_url = $run_url' \
+            > releases/live.json
+          git config user.name "benchmark-deploy-bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git add releases/live.json
+          git commit -m "deploy-prod: record digest ${{ inputs.digest }}"
+          git push origin HEAD:main

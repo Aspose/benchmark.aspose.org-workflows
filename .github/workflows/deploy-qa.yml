@@ -1,0 +1,206 @@
+name: Deploy to QA
+
+# Publishing pipeline, QA side. Fetches a release built by the private
+# benchmark.aspose.org repository's site-build workflow, verifies it by
+# digest, deploys it to the QA Ceph bucket with a noindex robots.txt, runs
+# a post-deploy leak scan and a smoke test, and auto-rolls-back on
+# failure. No owner approval is required for a QA deploy.
+#
+# Started only by workflow_dispatch, with the input `digest`, never by a
+# push or pull_request trigger, and never by pull_request_target or
+# workflow_run (none of those triggers appear in this file at all).
+#
+# --- Design notes the operator should read before dispatching this ------
+# * Release archive: the tarball and a copy of the leak scanner are two
+#   assets of a GitHub Release named `release-<digest>` in the PRIVATE
+#   repository Aspose/benchmark.aspose.org (not stored here, and never
+#   committed to this public repository's git history). See that private
+#   repository's own release-pipeline documentation for the full design
+#   writeup.
+# * secrets.BENCHMARK_REPO_TOKEN: despite the name (kept for continuity
+#   with the name already chosen for this secret elsewhere), this is NOT GitHub's own
+#   auto-provided GITHUB_TOKEN -- a workflow's own GITHUB_TOKEN is scoped
+#   by GitHub itself to the repository the workflow runs in, with no way
+#   to extend it to a different repository. This must be a separate,
+#   fine-grained personal access token with read-only access to
+#   Aspose/benchmark.aspose.org's Releases (Contents: read), added as an
+#   environment secret on both the `qa` and `production` environments.
+#   THIS SECRET DOES NOT EXIST YET on this repository as of this
+#   writing -- creating it is left to a maintainer (an administrative,
+#   credential-provisioning action outside the scope of these workflow files); this
+#   workflow fails fast with a clear message if it is missing rather than
+#   silently doing nothing.
+# * vars.CEPH_ENDPOINT_URL, vars.CEPH_QA_BUCKET: the Ceph RGW S3 endpoint
+#   and the QA bucket name. The exact endpoint URL and bucket naming
+#   convention are not yet fixed anywhere in this project's design, so
+#   these are read as repository/environment variables rather than
+#   guessed literals; they must be set (Settings -> Environments -> qa ->
+#   Variables) before this workflow can actually sync anything. The two
+#   Ceph QA access-key secrets this workflow needs already exist on this
+#   repository as of this writing.
+# * Content-Security-Policy / noindex response headers: BunnyCDN sits in
+#   front of both hosts and likely supports setting custom response
+#   headers via its Edge Rules feature -- but that capability was NOT
+#   independently confirmed live; it remains a documented product-knowledge
+#   assumption, not a verified one. This
+#   workflow does not attempt to configure BunnyCDN itself (no BunnyCDN API
+#   credential has been provisioned in this plan); it is an administrative
+#   follow-up for the lead/owner, done once, outside any workflow run.
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "SHA-256 digest of the release to deploy (site-<digest>.tar.zst)"
+        required: true
+        type: string
+
+permissions:
+  contents: write # to commit releases/live.json back to this repository only
+
+env:
+  QA_BASE_URL: "https://benchmark-qa.aspose.org"
+  PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+
+jobs:
+  deploy-qa:
+    runs-on: ubuntu-latest
+    environment: qa
+    steps:
+      - name: Checkout (this repository only, to read/write releases/live.json)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Guard - required secret present
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.BENCHMARK_REPO_TOKEN }}" ]; then
+            echo "::error::secrets.BENCHMARK_REPO_TOKEN is not set on the qa environment. See this workflow's own header comment for the concrete design; it must be a fine-grained PAT with read-only access to ${PRIVATE_REPO}'s Releases, not GITHUB_TOKEN."
+            exit 1
+          fi
+
+      - name: Fetch, verify and extract the release by digest
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/site"
+          RELEASE_JSON="$(curl -sL --fail \
+            -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${DIGEST}")"
+          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${DIGEST}"'.tar.zst") | .url')"
+          SCANNER_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="leak_scan.py") | .url')"
+          if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" = "null" ]; then
+            echo "::error::no release found for digest $DIGEST (expected tag release-$DIGEST on $PRIVATE_REPO, asset site-$DIGEST.tar.zst)"
+            exit 1
+          fi
+          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
+          ACTUAL="$(sha256sum "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$DIGEST" ]; then
+            echo "::error::digest mismatch: input=$DIGEST actual=$ACTUAL -- refusing to deploy"
+            exit 1
+          fi
+          if [ -n "$SCANNER_URL" ] && [ "$SCANNER_URL" != "null" ]; then
+            curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+              -H "Accept: application/octet-stream" "$SCANNER_URL" -o "$RUNNER_TEMP/release/leak_scan.py"
+          fi
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/release/site.tar.zst" -C "$RUNNER_TEMP/site"
+          printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/site/robots.txt"
+          echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
+
+      - name: Record the currently-live QA digest, before overwriting it
+        run: |
+          set -euo pipefail
+          if [ -f releases/live.json ]; then
+            PREVIOUS="$(jq -r '.qa.digest // empty' releases/live.json)"
+          else
+            PREVIOUS=""
+          fi
+          echo "PREVIOUS_QA_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
+
+      - name: Sync to the QA Ceph bucket, with delete (no file-content logging)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "${{ vars.CEPH_QA_BUCKET }}" ]; then
+            echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_QA_BUCKET are not set on the qa environment. See this workflow's own header comment."
+            exit 1
+          fi
+          aws s3 sync "$SITE_DIR" "s3://${{ vars.CEPH_QA_BUCKET }}" \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
+
+      - name: Post-deploy leak scan (tools/cli/leak_scan.py --url), crawling the live QA site
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/release/leak_scan.py" ]; then
+            python3 "$RUNNER_TEMP/release/leak_scan.py" --url "${QA_BASE_URL}/"
+          else
+            echo "::warning::leak_scan.py was not found among this release's assets; post-deploy URL leak scan SKIPPED (disclosed gap, not a fabricated pass)."
+          fi
+
+      - name: Smoke test (home page + 3 pages)
+        id: smoke
+        run: |
+          set -euo pipefail
+          FAILED=0
+          for p in "/" "/benchmarks/" "/about/" "/sitemap.xml"; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "${QA_BASE_URL}${p}")"
+            echo "GET ${p} -> HTTP ${code}"
+            if [ "$code" != "200" ]; then FAILED=1; fi
+          done
+          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+
+      - name: Auto-rollback on smoke-test failure
+        if: steps.smoke.outputs.failed == '1'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::error::smoke test failed for digest ${{ inputs.digest }} -- rolling back"
+          if [ -z "${PREVIOUS_QA_DIGEST:-}" ]; then
+            echo "::error::no previous QA digest recorded; nothing to roll back to. Bucket is left as-is (broken); manual intervention required."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/rollback"
+          RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${PREVIOUS_QA_DIGEST}")"
+          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${PREVIOUS_QA_DIGEST}"'.tar.zst") | .url')"
+          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/rollback/site.tar.zst"
+          mkdir -p "$RUNNER_TEMP/rollback-site"
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/rollback/site.tar.zst" -C "$RUNNER_TEMP/rollback-site"
+          printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/rollback-site/robots.txt"
+          aws s3 sync "$RUNNER_TEMP/rollback-site" "s3://${{ vars.CEPH_QA_BUCKET }}" \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
+          exit 1
+
+      - name: Record the new live digest in releases/live.json
+        if: steps.smoke.outputs.failed == '0'
+        run: |
+          set -euo pipefail
+          mkdir -p releases
+          if [ -f releases/live.json ]; then
+            CURRENT="$(cat releases/live.json)"
+          else
+            CURRENT='{"qa":{"digest":null,"previous":null,"deployed_at":null,"run_url":null},"production":{"digest":null,"previous":null,"deployed_at":null,"run_url":null}}'
+          fi
+          echo "$CURRENT" | jq \
+            --arg digest "${{ inputs.digest }}" \
+            --arg previous "${PREVIOUS_QA_DIGEST}" \
+            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            '.qa.digest = $digest | .qa.previous = ($previous | select(length > 0)) | .qa.deployed_at = $deployed_at | .qa.run_url = $run_url' \
+            > releases/live.json
+          git config user.name "benchmark-deploy-bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git add releases/live.json
+          git commit -m "deploy-qa: record digest ${{ inputs.digest }}"
+          git push origin HEAD:main
