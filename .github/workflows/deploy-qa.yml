@@ -131,6 +131,8 @@ jobs:
             echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_QA_BUCKET are not set on the qa environment. See this workflow's own header comment."
             exit 1
           fi
+          # From here on the bucket may differ from releases/live.json.
+          echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
           aws s3 sync "$SITE_DIR" "s3://${{ vars.CEPH_QA_BUCKET }}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
 
@@ -144,30 +146,22 @@ jobs:
           fi
 
       - name: Smoke test (home page + 3 pages)
-        id: smoke
         run: |
           set -euo pipefail
-          FAILED=0
-          for p in "/" "/benchmarks/" "/about/" "/sitemap.xml"; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' "${QA_BASE_URL}${p}")"
-            echo "GET ${p} -> HTTP ${code}"
-            if [ "$code" != "200" ]; then FAILED=1; fi
-          done
-          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+          python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${QA_BASE_URL}"
 
-      - name: Auto-rollback on smoke-test failure
-        if: steps.smoke.outputs.failed == '1'
+      # Runs when anything from the sync on failed (sync, leak scan or smoke
+      # test) and there is a different, earlier digest to restore.
+      - name: Auto-rollback after a failed deploy
+        id: rollback
+        if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && env.PREVIOUS_QA_DIGEST != '' && env.PREVIOUS_QA_DIGEST != inputs.digest
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
           BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          echo "::error::smoke test failed for digest ${{ inputs.digest }} -- rolling back"
-          if [ -z "${PREVIOUS_QA_DIGEST:-}" ]; then
-            echo "::error::no previous QA digest recorded; nothing to roll back to. Bucket is left as-is (broken); manual intervention required."
-            exit 1
-          fi
+          echo "::error::deploy failed for digest ${{ inputs.digest }} -- rolling back"
           mkdir -p "$RUNNER_TEMP/rollback"
           RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -180,25 +174,27 @@ jobs:
           printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/rollback-site/robots.txt"
           aws s3 sync "$RUNNER_TEMP/rollback-site" "s3://${{ vars.CEPH_QA_BUCKET }}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
-          exit 1
 
-      - name: Record the new live digest in releases/live.json
-        if: steps.smoke.outputs.failed == '0'
+      # A failed first deploy, or a failed rollback: nothing is deleted from
+      # the bucket. live.json keeps the last good digest and gains `failed`.
+      - name: Record a failed deploy that was not restored
+        if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && steps.rollback.outcome != 'success'
         run: |
           set -euo pipefail
-          mkdir -p releases
-          if [ -f releases/live.json ]; then
-            CURRENT="$(cat releases/live.json)"
-          else
-            CURRENT='{"qa":{"digest":null,"previous":null,"deployed_at":null,"run_url":null},"production":{"digest":null,"previous":null,"deployed_at":null,"run_url":null}}'
-          fi
-          echo "$CURRENT" | jq \
-            --arg digest "${{ inputs.digest }}" \
-            --arg previous "${PREVIOUS_QA_DIGEST}" \
-            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            '.qa.digest = $digest | .qa.previous = ($previous | select(length > 0)) | .qa.deployed_at = $deployed_at | .qa.run_url = $run_url' \
-            > releases/live.json
+          echo "::error::digest ${{ inputs.digest }} failed and no earlier release was restored. The qa bucket is left as uploaded and needs attention; recording this in releases/live.json."
+          python3 scripts/deploy_state.py record-failure --env qa \
+            --digest "${{ inputs.digest }}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          git config user.name "benchmark-deploy-bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git add releases/live.json
+          git commit -m "deploy-qa: record FAILED digest ${{ inputs.digest }}"
+          git push origin HEAD:main
+
+      - name: Record the new live digest in releases/live.json
+        run: |
+          set -euo pipefail
+          python3 scripts/deploy_state.py record-success --env qa \
+            --digest "${{ inputs.digest }}" --previous "${PREVIOUS_QA_DIGEST}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json

@@ -65,6 +65,10 @@ jobs:
             echo "::error::digest ${{ inputs.digest }} is not the digest currently live on QA (QA is at '${QA_DIGEST}'). Refusing to deploy an un-staged digest to production."
             exit 1
           fi
+          if [ "$(jq -r '.qa.failed.digest // empty' releases/live.json)" = "${{ inputs.digest }}" ]; then
+            echo "::error::digest ${{ inputs.digest }} is recorded as a failed QA deploy. Refusing to deploy it to production."
+            exit 1
+          fi
 
       - name: Fetch, verify and extract the release by digest
         env:
@@ -122,34 +126,28 @@ jobs:
             echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_PROD_BUCKET are not set on the production environment."
             exit 1
           fi
+          # From here on the bucket may differ from releases/live.json.
+          echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
           aws s3 sync "$SITE_DIR" "s3://${{ vars.CEPH_PROD_BUCKET }}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
 
       - name: Smoke test (home page + 3 pages)
-        id: smoke
         run: |
           set -euo pipefail
-          FAILED=0
-          for p in "/" "/benchmarks/" "/about/" "/sitemap.xml"; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' "${PROD_BASE_URL}${p}")"
-            echo "GET ${p} -> HTTP ${code}"
-            if [ "$code" != "200" ]; then FAILED=1; fi
-          done
-          echo "failed=$FAILED" >> "$GITHUB_OUTPUT"
+          python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${PROD_BASE_URL}"
 
-      - name: Auto-rollback on smoke-test failure
-        if: steps.smoke.outputs.failed == '1'
+      # Runs when anything from the sync on failed (sync, leak scan or smoke
+      # test) and there is a different, earlier digest to restore.
+      - name: Auto-rollback after a failed deploy
+        id: rollback
+        if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && env.PREVIOUS_PROD_DIGEST != '' && env.PREVIOUS_PROD_DIGEST != inputs.digest
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
           BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
         run: |
           set -euo pipefail
-          echo "::error::smoke test failed for digest ${{ inputs.digest }} -- rolling back production"
-          if [ -z "${PREVIOUS_PROD_DIGEST:-}" ]; then
-            echo "::error::no previous production digest recorded; nothing to roll back to. Bucket is left as-is (broken); manual intervention required."
-            exit 1
-          fi
+          echo "::error::deploy failed for digest ${{ inputs.digest }} -- rolling back production"
           mkdir -p "$RUNNER_TEMP/rollback" "$RUNNER_TEMP/rollback-site"
           RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -160,20 +158,27 @@ jobs:
           tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/rollback/site.tar.zst" -C "$RUNNER_TEMP/rollback-site"
           aws s3 sync "$RUNNER_TEMP/rollback-site" "s3://${{ vars.CEPH_PROD_BUCKET }}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
-          exit 1
 
-      - name: Record the new live digest in releases/live.json
-        if: steps.smoke.outputs.failed == '0'
+      # A failed first deploy, or a failed rollback: nothing is deleted from
+      # the bucket. live.json keeps the last good digest and gains `failed`.
+      - name: Record a failed deploy that was not restored
+        if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && steps.rollback.outcome != 'success'
         run: |
           set -euo pipefail
-          CURRENT="$(cat releases/live.json)"
-          echo "$CURRENT" | jq \
-            --arg digest "${{ inputs.digest }}" \
-            --arg previous "${PREVIOUS_PROD_DIGEST}" \
-            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            '.production.digest = $digest | .production.previous = ($previous | select(length > 0)) | .production.deployed_at = $deployed_at | .production.run_url = $run_url' \
-            > releases/live.json
+          echo "::error::digest ${{ inputs.digest }} failed and no earlier release was restored. The production bucket is left as uploaded and needs attention; recording this in releases/live.json."
+          python3 scripts/deploy_state.py record-failure --env production \
+            --digest "${{ inputs.digest }}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          git config user.name "benchmark-deploy-bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git add releases/live.json
+          git commit -m "deploy-prod: record FAILED digest ${{ inputs.digest }}"
+          git push origin HEAD:main
+
+      - name: Record the new live digest in releases/live.json
+        run: |
+          set -euo pipefail
+          python3 scripts/deploy_state.py record-success --env production \
+            --digest "${{ inputs.digest }}" --previous "${PREVIOUS_PROD_DIGEST}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json

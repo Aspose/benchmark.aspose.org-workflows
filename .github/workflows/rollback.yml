@@ -135,7 +135,7 @@ jobs:
             --arg previous "${{ inputs.digest }}" \
             --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            '.[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
+            'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
             > releases/live.json
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
