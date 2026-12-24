@@ -5,9 +5,9 @@
     "deployed_at": null,
     "run_url": null,
     "failed": {
-      "digest": "e6ff4ff9d5e58e8d1b6424af69b9254269d7a2e7199b80537e510a5b01f69127",
-      "failed_at": "2026-12-23T12:17:16Z",
-      "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/51330086672",
+      "digest": "57431591271362ee9083463377f45d78a9506044f145f3c795211b9e414f2423",
+      "failed_at": "2026-12-24T13:27:52Z",
+      "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/51594516501",
       "bucket": "not restored: it may hold all or part of this digest"
     }
   },
