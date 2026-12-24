@@ -43,7 +43,13 @@ env:
 
 jobs:
   rollback:
-    runs-on: ubuntu-latest
+    # The storage answers only inside the VPN, so this job runs on the one-job
+    # runner on the owner's PC (owner decision of 2026-12-24). Start it with
+    # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
+    runs-on: [self-hosted, ceph-deploy]
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout (this repository only, to read/write releases/live.json)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

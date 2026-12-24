@@ -63,7 +63,13 @@ env:
 
 jobs:
   deploy-qa:
-    runs-on: ubuntu-latest
+    # The storage answers only inside the VPN, so this job runs on the one-job
+    # runner on the owner's PC (owner decision of 2026-12-24). Start it with
+    # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
+    runs-on: [self-hosted, ceph-deploy]
+    defaults:
+      run:
+        shell: bash
     environment: qa
     steps:
       - name: Checkout (this repository only, to read/write releases/live.json)
