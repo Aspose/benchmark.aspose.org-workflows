@@ -101,7 +101,7 @@ jobs:
           fi
           curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
             -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
-          ACTUAL="$(sha256sum "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
+          ACTUAL="$(sha256sum < "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
           if [ "$ACTUAL" != "$PREVIOUS_DIGEST" ]; then
             echo "::error::digest mismatch on rollback target: expected=$PREVIOUS_DIGEST actual=$ACTUAL"
             exit 1

@@ -94,7 +94,7 @@ jobs:
           fi
           curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
             -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
-          ACTUAL="$(sha256sum "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
+          ACTUAL="$(sha256sum < "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
           if [ "$ACTUAL" != "$DIGEST" ]; then
             echo "::error::digest mismatch: input=$DIGEST actual=$ACTUAL -- refusing to deploy"
             exit 1
