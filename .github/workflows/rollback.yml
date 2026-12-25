@@ -45,6 +45,8 @@ permissions:
   contents: write # to commit releases/live.json back to this repository only
 
 env:
+  # The dispatch input reaches the shell only through the environment, after the guard step.
+  DIGEST_INPUT: ${{ inputs.digest }}
   PRIVATE_REPO: "Aspose/benchmark.aspose.org"
 
 jobs:
@@ -61,6 +63,11 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Guard - the digest input is a SHA-256
+        shell: bash
+        run: |
+          [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
+
       - name: Checkout (this repository only, to read/write releases/live.json)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -84,8 +91,8 @@ jobs:
           ENV="${{ inputs.environment }}"
           LIVE="$(jq -r --arg e "$ENV" '.[$e].digest // empty' releases/live.json)"
           PREVIOUS="$(jq -r --arg e "$ENV" '.[$e].previous // empty' releases/live.json)"
-          if [ "$LIVE" != "${{ inputs.digest }}" ]; then
-            echo "::error::input digest ${{ inputs.digest }} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
+          if [ "$LIVE" != "${DIGEST_INPUT}" ]; then
+            echo "::error::input digest ${DIGEST_INPUT} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
             exit 1
           fi
           if [ -z "$PREVIOUS" ]; then
@@ -142,7 +149,7 @@ jobs:
           echo "$CURRENT" | jq \
             --arg e "$TARGET_ENV" \
             --arg digest "$PREVIOUS_DIGEST" \
-            --arg previous "${{ inputs.digest }}" \
+            --arg previous "${DIGEST_INPUT}" \
             --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
@@ -164,6 +171,11 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Guard - the digest input is a SHA-256
+        shell: bash
+        run: |
+          [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
+
       - name: Checkout (this repository only, to read/write releases/live.json)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -187,8 +199,8 @@ jobs:
           ENV="${{ inputs.environment }}"
           LIVE="$(jq -r --arg e "$ENV" '.[$e].digest // empty' releases/live.json)"
           PREVIOUS="$(jq -r --arg e "$ENV" '.[$e].previous // empty' releases/live.json)"
-          if [ "$LIVE" != "${{ inputs.digest }}" ]; then
-            echo "::error::input digest ${{ inputs.digest }} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
+          if [ "$LIVE" != "${DIGEST_INPUT}" ]; then
+            echo "::error::input digest ${DIGEST_INPUT} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
             exit 1
           fi
           if [ -z "$PREVIOUS" ]; then
@@ -245,7 +257,7 @@ jobs:
           echo "$CURRENT" | jq \
             --arg e "$TARGET_ENV" \
             --arg digest "$PREVIOUS_DIGEST" \
-            --arg previous "${{ inputs.digest }}" \
+            --arg previous "${DIGEST_INPUT}" \
             --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \

@@ -167,7 +167,7 @@ class Workflow(TempCase):
         write_site(bucket, {"preexisting.html": "x"})
         shutil.copytree(ROOT / "scripts", work / "scripts")
         env = {"SITE_DIR": site.as_posix(), "RUNNER_TEMP": (self.tmp / "rt").as_posix(),
-               "BENCHMARK_REPO_TOKEN": "placeholder", "PRIVATE_REPO": "placeholder"}
+               "BENCHMARK_REPO_TOKEN": "placeholder", "PRIVATE_REPO": "placeholder", "DIGEST_INPUT": "new"}
         prefix = "PREVIOUS_QA_DIGEST" if "qa" in name else "PREVIOUS_PROD_DIGEST"
         env[prefix] = previous
         github_env = self.tmp / "github_env"
@@ -281,6 +281,31 @@ class QaWorkflowTest(Workflow):
                         script = self.tmp / "check.sh"
                         script.write_text(step["run"], encoding="utf-8", newline="\n")
                         subprocess.run([BASH, "-n", script.as_posix()], check=True)
+
+
+class DigestGuardTest(TempCase):
+    """Every job starts by refusing a digest that is not a SHA-256, before any script reads it."""
+
+    def guard(self, path, job, value):
+        first = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"][job]["steps"][0]
+        self.assertTrue(first["name"].startswith("Guard - the digest"), (path.name, job))
+        script = self.tmp / "guard.sh"
+        script.write_text(first["run"], encoding="utf-8", newline="\n")
+        env = dict(os.environ, DIGEST_INPUT=value)
+        return subprocess.run([BASH, script.as_posix()], env=env, capture_output=True, cwd=self.tmp).returncode
+
+    def test_only_a_sha256_passes_and_no_script_pastes_the_input(self):
+        marker = self.tmp / "injected"
+        bad = ["", "a" * 63, "A" * 64, "a" * 65, "$(touch injected)", "a" * 64 + "; touch injected", "a" * 64 + "\nx"]
+        for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+            jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+            for job, body in jobs.items():
+                for step in body["steps"]:
+                    self.assertNotIn("inputs.digest", step.get("run", ""), (path.name, job, step.get("name")))
+                self.assertEqual(self.guard(path, job, "0123456789abcdef" * 4), 0, (path.name, job))
+                for value in bad:
+                    self.assertNotEqual(self.guard(path, job, value), 0, (path.name, job, value))
+        self.assertFalse(marker.exists())
 
 
 class ProdWorkflowTest(QaWorkflowTest):
