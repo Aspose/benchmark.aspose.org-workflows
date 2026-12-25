@@ -1,0 +1,108 @@
+# tools/workflows/file-judges-exam.yml
+#
+# PT-D24-P01 (plan/pilot-plan/taskcards/PT-D24.md; blueprint B32, "Three judges for saved files"): build the container of
+# the three judges and have them pass the exam on a GitHub-hosted Linux machine, then the drills: the good files of the exam
+# judged with a judge taken out or part of the comparison, where no part may come out sound.
+#
+# The source is kept here (blueprint B11: workflows live in the public workflows repository, their source in
+# tools/workflows/). It runs from that repository or from .github/workflows/ of this one: it checks out the repository and
+# commit it is given. Actions are pinned by commit SHA; inputs reach scripts only through env. workflow_dispatch only; it reads no secret, writes nothing back and deploys nothing. The container
+# runs with --network none, a read-only file system and no capabilities; only the image build uses the network.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "The repository that holds the judges (owner/name)."
+        required: true
+        default: "Aspose/benchmark.aspose.org"
+      ref:
+        description: "The commit (full SHA) to build and examine."
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "file-judges-exam-${{ inputs.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  exam:
+    name: "Exam of the three judges on linux-x64"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.ref }}
+          path: repo
+          persist-credentials: false
+
+      - name: Stage the build context
+        env:
+          WANTED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          test "$(git -C repo rev-parse HEAD)" = "$WANTED_REF"
+          python3 -I -B repo/tools/skills/verification-file-judges/judges.py stage --out "$RUNNER_TEMP/context"
+
+      - name: Build the image
+        run: |
+          set -euo pipefail
+          docker build --pull -t file-judges:exam -f "$RUNNER_TEMP/context/benchmarks/judges/Containerfile" "$RUNNER_TEMP/context"
+          mkdir -p "$RUNNER_TEMP/out"
+          docker image inspect file-judges:exam --format '{{json .}}' > "$RUNNER_TEMP/out/image.json"
+
+      - name: Take the exam (no network)
+        run: |
+          set -euo pipefail
+          run() { docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
+                    --security-opt no-new-privileges --memory 4g --pids-limit 1024 file-judges:exam "$@"; }
+          set +e
+          run exam --schemas /opt/schemas > "$RUNNER_TEMP/out/exam.json" 2> "$RUNNER_TEMP/out/exam.log"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/out/exam.log"
+          test "$code" -eq 0
+
+      - name: Run the drills (no network)
+        if: always()
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
+            --security-opt no-new-privileges --memory 4g --pids-limit 1024 file-judges:exam drill --schemas /opt/schemas \
+            > "$RUNNER_TEMP/out/drill.json" 2> "$RUNNER_TEMP/out/drill.log"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/out/drill.log"
+          test "$code" -eq 0
+
+      - name: Record the machine
+        if: always()
+        env:
+          WANTED_REPOSITORY: ${{ inputs.repository }}
+          WANTED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/out/machine.json" <<'EOF'
+          import json, os, platform, sys
+          cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "")
+          json.dump({"runner_os": os.environ.get("RUNNER_OS"), "runner_arch": os.environ.get("RUNNER_ARCH"),
+                     "image_os": os.environ.get("ImageOS"), "image_version": os.environ.get("ImageVersion"),
+                     "kernel": platform.release(), "cpu": cpu, "cpus": os.cpu_count(),
+                     "run_id": os.environ.get("GITHUB_RUN_ID"), "repository": os.environ.get("WANTED_REPOSITORY"),
+                     "ref": os.environ.get("WANTED_REF")},
+                    open(sys.argv[1], "w"), indent=1, sort_keys=True)
+          EOF
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: "file-judges-exam-${{ inputs.ref }}"
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 5
