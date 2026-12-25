@@ -4,7 +4,8 @@ name: Rollback
 # environment (qa or production). By design decision, rolling back to a
 # previously-approved release needs no new approval, so this workflow deliberately does NOT declare an
 # `environment:` key at all -- not even `environment: production` -- so it
-# never enters GitHub's environment-approval gate, for either target.
+# never enters GitHub's environment-approval gate for production. (Since 2026-12-25 the QA job declares
+# environment qa, which has no protection rules, so it adds no approval either.)
 #
 # --- A deliberate, disclosed exception, read before relying on this -----
 # The general design intends secrets to live only as environment secrets
@@ -22,6 +23,11 @@ name: Rollback
 # repository-level copy for rollback's use, or the owner must decide
 # rollback should require approval after all. Recorded here, not silently
 # worked around.
+#
+# Changed 2026-12-25 (supervisor, under the owner's delegation): the QA and production rollbacks are two
+# jobs, each gated on the chosen environment. The QA job declares `environment: qa`, which gives it the QA
+# storage endpoint (vars.CEPH_ENDPOINT_URL), and reads only the repository-level CEPH_QA_* keys; the
+# production job declares no environment and reads only the production keys and endpoint.
 on:
   workflow_dispatch:
     inputs:
@@ -42,7 +48,11 @@ env:
   PRIVATE_REPO: "Aspose/benchmark.aspose.org"
 
 jobs:
-  rollback:
+  rollback-qa:
+    if: inputs.environment == 'qa'
+    # QA only. environment: qa (no protection rules) gives this job the QA storage endpoint (vars.CEPH_ENDPOINT_URL).
+    # The keys are the repository-level CEPH_QA_* secrets; this job reads no production key.
+    environment: qa
     # The storage answers only inside the VPN, so this job runs on the one-job
     # runner on the owner's PC (owner decision of 2026-12-24). Start it with
     # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
@@ -115,15 +125,112 @@ jobs:
       - name: Sync the previous release back to the target bucket (no file-content logging)
         run: |
           set -euo pipefail
-          if [ "$TARGET_ENV" = "qa" ]; then
-            export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_QA_ACCESS_KEY_ID }}"
-            export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}"
-            BUCKET="${{ vars.CEPH_QA_BUCKET }}"
-          else
-            export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}"
-            export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}"
-            BUCKET="${{ vars.CEPH_PROD_BUCKET }}"
+          export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_QA_ACCESS_KEY_ID }}"
+          export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}"
+          BUCKET="${{ vars.CEPH_QA_BUCKET }}"
+          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "$BUCKET" ]; then
+            echo "::error::vars.CEPH_ENDPOINT_URL / the target bucket variable are not set."
+            exit 1
           fi
+          aws s3 sync "$SITE_DIR" "s3://${BUCKET}" \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
+
+      - name: Record the rollback in releases/live.json (swap digest/previous)
+        run: |
+          set -euo pipefail
+          CURRENT="$(cat releases/live.json)"
+          echo "$CURRENT" | jq \
+            --arg e "$TARGET_ENV" \
+            --arg digest "$PREVIOUS_DIGEST" \
+            --arg previous "${{ inputs.digest }}" \
+            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
+            > releases/live.json
+          git config user.name "benchmark-deploy-bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git add releases/live.json
+          git commit -m "rollback: $TARGET_ENV -> $PREVIOUS_DIGEST"
+          git push origin HEAD:main
+
+  rollback-production:
+    if: inputs.environment == 'production'
+    # Production: no environment key on purpose (no new approval to roll back); it reads the production keys only.
+    # The storage answers only inside the VPN, so this job runs on the one-job
+    # runner on the owner's PC (owner decision of 2026-12-24). Start it with
+    # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
+    runs-on: [self-hosted, ceph-deploy]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout (this repository only, to read/write releases/live.json)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Guard - required secret present
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.BENCHMARK_REPO_TOKEN }}" ]; then
+            echo "::error::secrets.BENCHMARK_REPO_TOKEN is not set. See deploy-qa.yml's header comment for the concrete design."
+            exit 1
+          fi
+
+      - name: Guard - confirm the live digest and find the previous one
+        run: |
+          set -euo pipefail
+          if [ ! -f releases/live.json ]; then
+            echo "::error::releases/live.json does not exist yet -- nothing has ever been deployed, so there is nothing to roll back."
+            exit 1
+          fi
+          ENV="${{ inputs.environment }}"
+          LIVE="$(jq -r --arg e "$ENV" '.[$e].digest // empty' releases/live.json)"
+          PREVIOUS="$(jq -r --arg e "$ENV" '.[$e].previous // empty' releases/live.json)"
+          if [ "$LIVE" != "${{ inputs.digest }}" ]; then
+            echo "::error::input digest ${{ inputs.digest }} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
+            exit 1
+          fi
+          if [ -z "$PREVIOUS" ]; then
+            echo "::error::no previous digest is recorded for $ENV; there is nothing to roll back to."
+            exit 1
+          fi
+          echo "PREVIOUS_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
+          echo "TARGET_ENV=$ENV" >> "$GITHUB_ENV"
+
+      - name: Fetch and verify the previous release
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/site"
+          RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${PREVIOUS_DIGEST}")"
+          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${PREVIOUS_DIGEST}"'.tar.zst") | .url')"
+          if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" = "null" ]; then
+            echo "::error::no release found for the previous digest $PREVIOUS_DIGEST -- cannot roll back"
+            exit 1
+          fi
+          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
+          ACTUAL="$(sha256sum < "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$PREVIOUS_DIGEST" ]; then
+            echo "::error::digest mismatch on rollback target: expected=$PREVIOUS_DIGEST actual=$ACTUAL"
+            exit 1
+          fi
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/release/site.tar.zst" -C "$RUNNER_TEMP/site"
+          if [ "$TARGET_ENV" = "qa" ]; then
+            printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/site/robots.txt"
+          fi
+          echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
+
+      - name: Sync the previous release back to the target bucket (no file-content logging)
+        run: |
+          set -euo pipefail
+          export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}"
+          export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}"
+          BUCKET="${{ vars.CEPH_PROD_BUCKET }}"
           if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "$BUCKET" ]; then
             echo "::error::vars.CEPH_ENDPOINT_URL / the target bucket variable are not set."
             exit 1
