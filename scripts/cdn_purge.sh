@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Purge the QA site from the CDN, for deploy-qa.yml and the QA rollback. Production is never purged here.
+# BUNNY_CDN_KEY (a secret) and BUNNY_PURGE_API_URL (a variable: the address without a query) come from
+# the environment. Neither is written in this repository.
+# The source of this file is tools/workflows/scripts/cdn_purge.sh in the benchmark repository; its
+# tests are there.
+set -euo pipefail
+
+target="https://benchmark-qa.aspose.org/*"
+key="${BUNNY_CDN_KEY:-}"
+api="${BUNNY_PURGE_API_URL:-}"
+
+if [ -z "$key" ]; then
+  echo "::notice::CDN not purged: the secret BUNNY_CDN_KEY is not set. Cached pages may be served until they expire."
+  exit 0
+fi
+echo "::add-mask::$key"
+if [ -z "$api" ]; then
+  echo "::warning::CDN not purged: the variable BUNNY_PURGE_API_URL is not set."
+  exit 0
+fi
+# Plain http only to this machine, for the tests.
+case "$api" in
+  *\?*) echo "::error::CDN not purged: BUNNY_PURGE_API_URL must not hold a query."; exit 1 ;;
+  https://* | http://127.0.0.1:*) ;;
+  *) echo "::error::CDN not purged: BUNNY_PURGE_API_URL is not an https address."; exit 1 ;;
+esac
+
+# The key goes to curl on stdin, not on its command line. No -S: an error text would print the address.
+status="$(printf 'X-Api-Key: %s\n' "$key" |
+  curl -s -G -H @- --data-urlencode "url=$target" -o /dev/null -w '%{http_code}' \
+    --retry 2 --max-time 120 "$api?async=true")" || true
+case "$status" in
+  2??) echo "CDN purge accepted for $target (HTTP $status)." ;;
+  *) echo "::error::CDN purge of $target failed (HTTP status ${status:-none})."; exit 1 ;;
+esac
