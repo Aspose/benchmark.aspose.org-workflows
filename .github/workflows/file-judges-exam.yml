@@ -9,7 +9,7 @@
 # and deploys nothing. The container runs with --network none, a read-only file system and no capabilities; only the
 # image build uses the network.
 #
-# The only secret is BENCHMARK_REPO_TOKEN (read-only), used by the checkout of the benchmark repository and not kept.
+# The only secret is BENCHMARK_REPO_TOKEN (read-only), used by the quiet fetch of the benchmark repository and not kept.
 # An earlier approval of this workflow said it reads no secret; the owner's delegate changed that on 26 December 2026
 # (L072), because the benchmark repository becomes private.
 #
@@ -41,7 +41,7 @@ jobs:
     env:
       CERT_SHA256: ${{ vars.BENCHMARK_RESULTS_CERT_SHA256 }}
     steps:
-      # The checkout prints paths under the home folder of the runner's account; this repository's logs are public.
+      # Step headers name paths under the home folder of the runner's account; this repository's logs are public.
       - name: Keep the home folder of the runner's account out of the log
         shell: bash
         run: |
@@ -57,15 +57,27 @@ jobs:
           set -euo pipefail
           [[ "$WANTED_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref is not a full commit SHA"; exit 1; }
 
-      - name: Check out the commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-        with:
-          repository: Aspose/benchmark.aspose.org
-          ref: ${{ inputs.ref }}
-          path: repo
-          token: ${{ secrets.BENCHMARK_REPO_TOKEN }}
-          persist-credentials: false
-          show-progress: false
+      # Not actions/checkout: it prints "HEAD is now at <sha> <subject>", a line of the private repository.
+      - name: Fetch the commit (quietly; the token is not kept)
+        env:
+          TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          WANTED_REF: ${{ inputs.ref }}
+          PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+        run: |
+          set -euo pipefail
+          [ -n "${TOKEN:-}" ] || { echo "::error::BENCHMARK_REPO_TOKEN is not set"; exit 1; }
+          AUTH="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          # The trap and not `{ ...; } || ...`: inside such a group `set -e` does not apply.
+          exec 3>&1
+          trap 'echo "::error::the commit could not be fetched" >&3' ERR
+          {
+            git init -q repo
+            git -C repo remote add origin "https://github.com/$PRIVATE_REPO.git"
+            git -C repo fetch -q --depth=1 origin "$WANTED_REF"
+            git -C repo checkout -q --detach FETCH_HEAD
+          } > /dev/null 2>&1
 
       - name: Stage the build context (quietly)
         env:

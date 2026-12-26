@@ -13,7 +13,9 @@
 # BENCHMARK_REPO_TOKEN and the variable BENCHMARK_RESULTS_CERT_SHA256. workflow_dispatch only.
 #
 # One job per system, because each has its own max-parallel: Linux 6, Windows 2, macOS 1, so one run takes at
-# most 6 jobs at once of the organisation's limit. GitHub has no YAML anchors: the three step lists are the same
+# most 6 jobs at once of the organisation's limit. Each leg also holds one of the hosted slots it shares with
+# benchmark-matrix.yml (3 Linux, 2 Windows, 1 macOS across all runs; queue: max, nothing waiting is cancelled).
+# GitHub has no YAML anchors: the three step lists are the same
 # (tests/runtimes/test_runtime_environment_check_workflow.py).
 on:
   workflow_dispatch:
@@ -35,6 +37,10 @@ jobs:
     name: "${{ matrix.runtime }} on ${{ matrix.environment }}"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: hosted-${{ matrix.slot }}
+      queue: max
+      cancel-in-progress: false
     env:
       PRIVATE_REPO: "Aspose/benchmark.aspose.org"
       DIGEST_INPUT: ${{ inputs.digest }}
@@ -49,10 +55,13 @@ jobs:
         include:
           - environment: linux-x64
             runtime: python
+            slot: linux-0
           - environment: linux-x64
             runtime: java
+            slot: linux-1
           - environment: linux-x64
             runtime: net
+            slot: linux-2
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
@@ -152,6 +161,10 @@ jobs:
     name: "${{ matrix.runtime }} on ${{ matrix.environment }}"
     runs-on: windows-latest
     timeout-minutes: 30
+    concurrency:
+      group: hosted-${{ matrix.slot }}
+      queue: max
+      cancel-in-progress: false
     env:
       PRIVATE_REPO: "Aspose/benchmark.aspose.org"
       DIGEST_INPUT: ${{ inputs.digest }}
@@ -166,10 +179,13 @@ jobs:
         include:
           - environment: windows-x64
             runtime: python
+            slot: windows-0
           - environment: windows-x64
             runtime: java
+            slot: windows-1
           - environment: windows-x64
             runtime: net
+            slot: windows-0
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
@@ -269,6 +285,10 @@ jobs:
     name: "${{ matrix.runtime }} on ${{ matrix.environment }}"
     runs-on: macos-latest
     timeout-minutes: 30
+    concurrency:
+      group: hosted-${{ matrix.slot }}
+      queue: max
+      cancel-in-progress: false
     env:
       PRIVATE_REPO: "Aspose/benchmark.aspose.org"
       DIGEST_INPUT: ${{ inputs.digest }}
@@ -283,10 +303,13 @@ jobs:
         include:
           - environment: macos-arm64
             runtime: python
+            slot: macos-0
           - environment: macos-arm64
             runtime: java
+            slot: macos-0
           - environment: macos-arm64
             runtime: net
+            slot: macos-0
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash

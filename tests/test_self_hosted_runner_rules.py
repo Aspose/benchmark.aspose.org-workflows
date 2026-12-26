@@ -7,6 +7,7 @@ GitHub prints the runner name, the runner group name and the machine name in "Se
 no workflow file can hide those lines."""
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shutil
@@ -150,3 +151,106 @@ def test_the_production_guard_names_files_inside_the_site_only(tmp_path):
                QA_HOSTNAME="qa.example")
     done = subprocess.run([BASH, "guard.sh"], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert done.returncode == 1 and "Files: a/p.html" in done.stdout and tmp_path.as_posix() not in done.stdout
+
+
+# ---- what no step of any workflow may do, and the guards of the deploy jobs
+
+ALL_STEPS = [(name, job, body, step) for name, workflow in WF.items() for job, body in workflow["jobs"].items()
+             for step in body["steps"]]
+PRIVATE = re.compile(r"secrets\.|github\.token")
+
+
+def printed_secrets(workflow: dict) -> list:
+    """The script lines that print a value that came from a secret or a token. Allowed: the mask line, and the
+    pipe into base64 that makes the header of a fetch or push."""
+    found = []
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            run = step.get("run", "")
+            env = {**workflow.get("env", {}), **job.get("env", {}), **step.get("env", {})}
+            names = {key for key, value in env.items() if PRIVATE.search(str(value))}
+            names |= set(re.findall(r"\b(\w+)=\"\$\{\{ (?:secrets\.|github\.token)", run))
+            names |= set(re.findall(r"\b(\w+)=\"\$\(printf [^\n]*\| base64", run))  # the header value
+            expands = re.compile(r"\$\{\{[^}]*(secrets\.|github\.token)|\$\{?(%s)\b" % "|".join(sorted(names) or ["(?!)"]))
+            for line in run.splitlines():
+                for match in re.finditer(r"\b(echo|printf)\b((?:\$\{\{.*?\}\}|\"[^\"]*\"|'[^']*'|[^;|&\"'])*)", line):
+                    text, rest = match.group(2), line[match.end():]
+                    if not expands.search(text) or text.strip().startswith('"::add-mask::'):
+                        continue
+                    if re.match(r"\| base64 -w0\)", rest):
+                        continue
+                    found.append(line.strip())
+    return found
+
+
+def test_no_script_prints_a_secret_or_a_token():
+    assert [line for workflow in WF.values() for line in printed_secrets(workflow)] == []
+
+
+@pytest.mark.parametrize("line", [
+    'echo "$BENCHMARK_REPO_TOKEN"', 'echo "token is ${BENCHMARK_REPO_TOKEN}"', "printf '%s' \"$BENCHMARK_REPO_TOKEN\"",
+    'echo "${{ secrets.BENCHMARK_REPO_TOKEN }}"', 'echo "$auth"', 'echo "$BENCHMARK_REPO_TOKEN" | cat'])
+def test_a_planted_print_of_a_secret_is_found(line):
+    run = 'auth="$(printf \'x:%s\' "$BENCHMARK_REPO_TOKEN" | base64 -w0)"\necho "::add-mask::$auth"\n' + line
+    step = {"env": {"BENCHMARK_REPO_TOKEN": "${{ secrets.BENCHMARK_REPO_TOKEN }}"}, "run": run}
+    assert printed_secrets({"jobs": {"j": {"steps": [step]}}}) == [line]
+
+
+@pytest.mark.parametrize("workflow,job", SELF_HOSTED)
+def test_the_header_of_a_push_applies_to_github_and_carries_the_token(tmp_path, workflow, job):
+    pushes = [s for s in steps(workflow, job) if "git push" in s.get("run", "")]
+    for number, step in enumerate(pushes):
+        tail = step["run"][step["run"].index("git config user.name"):]
+        seen = tmp_path / ("seen%d" % number)
+        # git config reads the same environment as git push would, for the address the checkout set as origin.
+        stub = ('git() { if [ "$1" = push ]; then command git config --get-urlmatch http.extraheader '
+                'https://github.com/Aspose/benchmark.aspose.org-workflows > "%s"; fi; }\n' % seen.as_posix())
+        (tmp_path / "push.sh").write_bytes((stub + tail).encode())
+        env = dict(os.environ, PUSH_TOKEN="made-up-token", DIGEST_INPUT="d", PREVIOUS_DIGEST="p", TARGET_ENV="qa")
+        done = subprocess.run([BASH, "-eo", "pipefail", "push.sh"], cwd=tmp_path, env=env, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        header = base64.b64encode(b"x-access-token:made-up-token").decode()
+        assert seen.read_text().strip() == "AUTHORIZATION: basic " + header
+        assert done.stdout.splitlines() == ["::add-mask::" + header]
+
+
+STORAGE_JOBS = [(name, job) for name, job in SELF_HOSTED if "secrets.CEPH_" in yaml.safe_dump(WF[name]["jobs"][job])]
+
+
+def test_every_self_hosted_job_reads_the_storage_secrets():
+    assert STORAGE_JOBS == SELF_HOSTED
+
+
+@pytest.mark.parametrize("workflow,job", STORAGE_JOBS)
+@pytest.mark.parametrize("endpoint,bucket,passes", [("e", "b", True), ("", "b", False), ("e", "", False)])
+def test_the_first_step_refuses_an_empty_endpoint_or_bucket(tmp_path, workflow, job, endpoint, bucket, passes):
+    (tmp_path / "first.sh").write_bytes(steps(workflow, job)[0]["run"].encode())
+    env = dict(os.environ, DIGEST_INPUT="0" * 64, STORAGE_ENDPOINT=endpoint, STORAGE_BUCKET=bucket)
+    done = subprocess.run([BASH, "-eo", "pipefail", "first.sh"], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert (done.returncode == 0) is passes
+
+
+# ---- at most 8 hosted jobs at once across these workflows (L072)
+
+SLOTS = {"ubuntu-latest": ["linux-0", "linux-1", "linux-2"], "windows-latest": ["windows-0", "windows-1"],
+         "macos-latest": ["macos-0"]}
+SLOT_GROUP = "hosted-${{ matrix.slot }}"
+# One job at a time each, beside the 6 slots.
+SINGLE = ["file-judges-exam", "repository-tests"]
+
+
+def test_every_hosted_job_holds_one_of_the_8_places():
+    assert sum(len(v) for v in SLOTS.values()) + len(SINGLE) == 8
+    for name, workflow in WF.items():
+        for job, body in workflow["jobs"].items():
+            if (name, job) in SELF_HOSTED:
+                continue
+            concurrency = body.get("concurrency") or workflow["concurrency"]
+            group = concurrency["group"]
+            if group in SINGLE:
+                assert name == group + ".yml" and len(workflow["jobs"]) == 1, name
+                continue
+            assert group in (SLOT_GROUP, "hosted-linux-0"), (name, job, group)
+            assert concurrency["queue"] == "max" and concurrency["cancel-in-progress"] is False
+            if group == SLOT_GROUP and body["runs-on"] != "${{ matrix.runner }}":
+                assert {e["slot"] for e in body["strategy"]["matrix"]["include"]} <= set(SLOTS[body["runs-on"]])
