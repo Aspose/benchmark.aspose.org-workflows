@@ -50,7 +50,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.13" # the line benchmarks/runtimes/python/locked_environment.py pins
 
       - name: Fetch the commit (quietly; the token is not kept)
         id: fetch
@@ -94,7 +94,12 @@ jobs:
             mkdir -p "$RUNNER_TEMP/hugo-bin"
             tar -xzf "$RUNNER_TEMP/hugo.tar.gz" -C "$RUNNER_TEMP/hugo-bin" hugo
             echo "$RUNNER_TEMP/hugo-bin" >> "$GITHUB_PATH"
-            python -m pip install pytest==9.1.1 pytest-xdist==3.9.0 jsonschema==4.26.0 pyyaml==6.0.3 -r tools/skills/verification-recount/requirements.txt
+            python -m pip install pytest==9.1.1 pytest-xdist==3.9.0 pyyaml==6.0.3 -r benchmarks/runtimes/python/requirements.lock.txt -r tools/skills/verification-recount/requirements.txt
+            # The libraries the adapter tests run: the hash-locked ones first, then the rest at the versions of the
+            # adapters' adapter.json (and the dependencies they need), without resolving anything newer.
+            python -m pip install --no-deps --require-hashes -r benchmarks/adapters/python/openpyxl/requirements.lock.txt
+            python -m pip install --no-deps --require-hashes -r benchmarks/adapters/python/aspose-cells-foss/requirements.lock.txt
+            python -m pip install --no-deps python-pptx==1.0.2 aspose-slides-foss==26.8.0 lxml==6.1.3 pillow==13.0.0 typing_extensions==4.16.0 XlsxWriter==3.3.6
             python -I -B tools/skills/verification-recount/fetch_schemas.py --out "$RUNNER_TEMP/ooxml-schemas"
           } > "$RUNNER_TEMP/report/setup.log" 2>&1
 
