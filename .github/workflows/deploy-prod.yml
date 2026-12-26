@@ -43,6 +43,7 @@ jobs:
     # runner on the owner's PC (owner decision of 2026-12-24). Start it with
     # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
     runs-on: [self-hosted, ceph-deploy]
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -63,6 +64,15 @@ jobs:
           if [ -z "${STORAGE_ENDPOINT:-}" ] || [ -z "${STORAGE_BUCKET:-}" ]; then
             echo "::error::the storage endpoint or bucket secret is empty in this environment"; exit 1
           fi
+
+      # The checkout names a file in the home folder of the runner's account; this repository's logs are public.
+      - name: Keep the home folder of the runner's account out of the log
+        shell: bash
+        run: |
+          for home in "${USERPROFILE:-}" "${HOME:-}"; do
+            [ "${#home}" -gt 3 ] || continue
+            printf '::add-mask::%s\n' "$home" "${home//\\//}" "${home//\\/\\\\}"
+          done
 
       - name: Checkout (this repository only, to read/write releases/live.json)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
