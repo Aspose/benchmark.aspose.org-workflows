@@ -125,9 +125,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # only when asked: the pack program of an older pack does not know --sessions
+          extra=()
+          [ "$SESSIONS" = all ] || extra=(--sessions "$SESSIONS")
           python3 -I bench/tools/cli/pack_benchmark.py matrix --dir bench \
             --family "$FAMILY" --platform "$PLATFORM" --competitor "$COMPETITOR" \
-            --environments "$ENVIRONMENTS" --runtime-versions "$RUNTIME_VERSIONS" --sessions "$SESSIONS" \
+            --environments "$ENVIRONMENTS" --runtime-versions "$RUNTIME_VERSIONS" "${extra[@]}" \
             --github-output "$GITHUB_OUTPUT"
           rm -rf pack bench
 
