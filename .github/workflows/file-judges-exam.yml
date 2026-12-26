@@ -101,7 +101,7 @@ jobs:
         run: |
           set -uo pipefail
           code=0
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
+          docker run --rm --init --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
             --security-opt no-new-privileges --memory 4g --pids-limit 1024 file-judges:exam exam --schemas /opt/schemas \
             > "$RUNNER_TEMP/report/exam.json" 2> "$RUNNER_TEMP/report/exam.log" || code=$?
           echo "$code" > "$RUNNER_TEMP/report/exam-exit.txt"
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -uo pipefail
           code=0
-          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
+          docker run --rm --init --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
             --security-opt no-new-privileges --memory 4g --pids-limit 1024 file-judges:exam drill --schemas /opt/schemas \
             > "$RUNNER_TEMP/report/drill.json" 2> "$RUNNER_TEMP/report/drill.log" || code=$?
           echo "$code" > "$RUNNER_TEMP/report/drill-exit.txt"
