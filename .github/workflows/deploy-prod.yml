@@ -141,6 +141,10 @@ jobs:
           fi
           # From here on the bucket may differ from releases/live.json.
           echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
+          # Copy every file, then delete what is gone. site-build stamps every file
+          # 2026-01-01, so `s3 sync` alone skips a changed file of the same size.
+          aws s3 cp "$SITE_DIR" "s3://${{ vars.CEPH_PROD_BUCKET }}" --recursive \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --only-show-errors
           aws s3 sync "$SITE_DIR" "s3://${{ vars.CEPH_PROD_BUCKET }}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
 
@@ -169,6 +173,10 @@ jobs:
           curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
             -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/rollback/site.tar.zst"
           tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/rollback/site.tar.zst" -C "$RUNNER_TEMP/rollback-site"
+          # Copy every file, then delete what is gone. site-build stamps every file
+          # 2026-01-01, so `s3 sync` alone skips a changed file of the same size.
+          aws s3 cp "$RUNNER_TEMP/rollback-site" "s3://${{ vars.CEPH_PROD_BUCKET }}" --recursive \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --only-show-errors
           aws s3 sync "$RUNNER_TEMP/rollback-site" "s3://${{ vars.CEPH_PROD_BUCKET }}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
 

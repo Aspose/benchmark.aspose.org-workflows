@@ -139,6 +139,10 @@ jobs:
             echo "::error::vars.CEPH_ENDPOINT_URL / the target bucket variable are not set."
             exit 1
           fi
+          # Copy every file, then delete what is gone. site-build stamps every file
+          # 2026-01-01, so `s3 sync` alone skips a changed file of the same size.
+          aws s3 cp "$SITE_DIR" "s3://${BUCKET}" --recursive \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --only-show-errors
           aws s3 sync "$SITE_DIR" "s3://${BUCKET}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
 
@@ -247,6 +251,10 @@ jobs:
             echo "::error::vars.CEPH_ENDPOINT_URL / the target bucket variable are not set."
             exit 1
           fi
+          # Copy every file, then delete what is gone. site-build stamps every file
+          # 2026-01-01, so `s3 sync` alone skips a changed file of the same size.
+          aws s3 cp "$SITE_DIR" "s3://${BUCKET}" --recursive \
+            --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --only-show-errors
           aws s3 sync "$SITE_DIR" "s3://${BUCKET}" \
             --endpoint-url "${{ vars.CEPH_ENDPOINT_URL }}" --delete --only-show-errors
 
