@@ -1,33 +1,15 @@
 name: Rollback
 
 # Redeploys the `previous` digest recorded in releases/live.json for one
-# environment (qa or production). By design decision, rolling back to a
-# previously-approved release needs no new approval, so this workflow deliberately does NOT declare an
-# `environment:` key at all -- not even `environment: production` -- so it
-# never enters GitHub's environment-approval gate for production. (Since 2026-12-25 the QA job declares
-# environment qa, which has no protection rules, so it adds no approval either.)
+# environment (qa or production). The owner approves every production rollback
+# (owner decision "Rollback asks my approval", which replaces the decision of
+# 24 December, under which a rollback was not approved again): the production job
+# declares `environment: production` and waits for him, like deploy-prod.yml.
+# The QA job declares environment qa. Each job reads the keys of its own
+# environment only.
 #
-# --- A deliberate, disclosed exception, read before relying on this -----
-# The general design intends secrets to live only as environment secrets
-# of `qa` and `production`. That is in tension with the no-new-approval
-# decision above: an environment secret can only be read by a job that
-# declares that environment, and declaring it is exactly what triggers the
-# approval gate this workflow must skip. As of this writing the four
-# CEPH_*_ACCESS_KEY_ID / CEPH_*_SECRET_ACCESS_KEY secrets exist as plain
-# REPOSITORY-level secrets (not environment secrets) -- this workflow
-# relies on that still being true for the production pair specifically
-# (CEPH_PROD_ACCESS_KEY_ID / CEPH_PROD_SECRET_ACCESS_KEY), so a repo-level
-# rollback can use them without an environment gate. If these two secrets
-# are later moved to be environment-scoped only, this workflow will start
-# failing to authenticate, and that migration must either keep a
-# repository-level copy for rollback's use, or the owner must decide
-# rollback should require approval after all. Recorded here, not silently
-# worked around.
-#
-# Changed 2026-12-25 (supervisor, under the owner's delegation): the QA and production rollbacks are two
-# jobs, each gated on the chosen environment. The QA job declares `environment: qa`, which gives it the QA
-# storage endpoint (secrets.CEPH_ENDPOINT_URL), and reads only the repository-level CEPH_QA_* keys; the
-# production job declares no environment and reads only the production keys and endpoint.
+# The automatic restore inside a failed deploy run is not this workflow: it is
+# a step of the deploy job the owner already approved and asks nothing more.
 on:
   workflow_dispatch:
     inputs:
@@ -52,8 +34,7 @@ env:
 jobs:
   rollback-qa:
     if: inputs.environment == 'qa'
-    # QA only. environment: qa (no protection rules) gives this job the QA storage endpoint (secrets.CEPH_ENDPOINT_URL).
-    # The keys are the repository-level CEPH_QA_* secrets; this job reads no production key.
+    # QA only: this job reads the QA keys and storage values, never production's.
     environment: qa
     # The storage answers only inside the VPN, so this job runs on the one-job
     # runner on the owner's PC (owner decision of 2026-12-24). Start it with
@@ -193,7 +174,8 @@ jobs:
 
   rollback-production:
     if: inputs.environment == 'production'
-    # Production: no environment key on purpose (no new approval to roll back); it reads the production keys only.
+    # Production: the run waits for the owner's approval; this job reads the production keys only.
+    environment: production
     # The storage answers only inside the VPN, so this job runs on the one-job
     # runner on the owner's PC (owner decision of 2026-12-24). Start it with
     # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
