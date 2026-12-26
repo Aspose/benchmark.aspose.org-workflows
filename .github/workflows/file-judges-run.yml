@@ -1,0 +1,196 @@
+# tools/workflows/file-judges-run.yml
+#
+# PT-D24 (plan/pilot-plan/taskcards/PT-D24.md; blueprint B32, "Three judges for saved files"): judge the saved files of a
+# timed run with the three judges on a GitHub-hosted Linux machine. The judges take their exam again in the same process
+# first; one wrong answer and no file is judged.
+#
+# The source is kept in the benchmark repository (blueprint B11); the workflow lives in the public workflows repository.
+# Actions are pinned by commit SHA; inputs reach scripts only through env. workflow_dispatch only; it writes nothing back
+# and deploys nothing. The container runs with --network none, a read-only file system and no capabilities.
+#
+# The files come from the private release archive: judges-<digest>.tar.zst of release judges-<digest>, made and published
+# by tools/skills/verification-file-judges/timed_judging.py, checked like a benchmark pack (SHA-256, then every file
+# against its manifest).
+#
+# THIS REPOSITORY IS PUBLIC, SO ITS LOGS AND ARTIFACTS ARE PUBLIC. Every output of the private code goes to a file, the
+# log shows how many files were asked for and answered and nothing about a verdict, and the one artifact is the report,
+# encrypted for certs/benchmark-results.pem (variable BENCHMARK_RESULTS_CERT_SHA256). It is named like a benchmark leg,
+# so matrix_run.py fetch, check-public and decrypt of the skill execution-benchmark-run take it unchanged.
+name: File judges run
+run-name: "judges ${{ inputs.digest }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "The commit (full SHA) of the benchmark repository whose judges are used."
+        required: true
+        type: string
+      digest:
+        description: "SHA-256 of judges-<digest>.tar.zst in the private release archive"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  judge:
+    name: "Judge the saved files on linux-x64"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    # one of the places of the hosted Linux machines (L072); a waiting job is not cancelled
+    concurrency:
+      group: hosted-linux-0
+      queue: max
+      cancel-in-progress: false
+    env:
+      CERT_SHA256: ${{ vars.BENCHMARK_RESULTS_CERT_SHA256 }}
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      # Step headers name paths under the home folder of the runner's account; this repository's logs are public.
+      - name: Keep the home folder of the runner's account out of the log
+        shell: bash
+        run: |
+          for home in "${USERPROFILE:-}" "${HOME:-}"; do
+            [ "${#home}" -gt 3 ] || continue
+            printf '::add-mask::%s\n' "$home" "${home//\\//}" "${home//\\/\\\\}"
+          done
+
+      - name: Check the inputs
+        env:
+          WANTED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$WANTED_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ref is not a full commit SHA"; exit 1; }
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::digest is not a SHA-256"; exit 1; }
+
+      # Not actions/checkout: it prints "HEAD is now at <sha> <subject>", a line of the private repository.
+      - name: Fetch the commit (quietly; the token is not kept)
+        env:
+          TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          WANTED_REF: ${{ inputs.ref }}
+          PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+        run: |
+          set -euo pipefail
+          [ -n "${TOKEN:-}" ] || { echo "::error::BENCHMARK_REPO_TOKEN is not set"; exit 1; }
+          AUTH="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          # The trap and not `{ ...; } || ...`: inside such a group `set -e` does not apply.
+          exec 3>&1
+          trap 'echo "::error::the commit could not be fetched" >&3' ERR
+          {
+            git init -q repo
+            git -C repo remote add origin "https://github.com/$PRIVATE_REPO.git"
+            git -C repo fetch -q --depth=1 origin "$WANTED_REF"
+            git -C repo checkout -q --detach FETCH_HEAD
+          } > /dev/null 2>&1
+
+      - name: Fetch the files and check them (quietly)
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+        run: |
+          set -euo pipefail
+          mkdir -p pack data report
+          cp repo/tools/cli/pack_benchmark.py sealer.py
+          gh release download "judges-$DIGEST" --repo "$PRIVATE_REPO" --pattern "judges-$DIGEST.tar.zst" --dir pack > /dev/null 2>&1 \
+            || { echo "::error::the files of this digest could not be fetched"; exit 1; }
+          [ "$(sha256sum "pack/judges-$DIGEST.tar.zst" | cut -d' ' -f1)" = "$DIGEST" ] \
+            || { echo "::error::the SHA-256 differs from the digest asked for"; exit 1; }
+          {
+            zstd -d -q -c "pack/judges-$DIGEST.tar.zst" > pack/judges.tar \
+              && python3 -I -c "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" pack/judges.tar data \
+              && python3 -I sealer.py check-tree --dir data
+          } > report/unpack.log 2>&1 || { echo "::error::the files could not be unpacked and checked"; exit 1; }
+          chmod -R a+rX data
+
+      - name: Build the image (quietly)
+        run: |
+          set -euo pipefail
+          python3 -I -B repo/tools/skills/verification-file-judges/judges.py stage --out "$PWD/context" \
+            > report/stage.log 2>&1 || { echo "::error::the build context could not be staged"; exit 1; }
+          docker build --pull -t file-judges:run -f context/benchmarks/judges/Containerfile context \
+            > report/build.log 2>&1 || { echo "::error::the image could not be built; the report holds the reason"; exit 1; }
+          docker image inspect file-judges:run --format '{{json .}}' > report/image.json 2> /dev/null
+
+      - name: Judge the files (no network, output to files only)
+        run: |
+          set -uo pipefail
+          code=0
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,size=2g --cap-drop ALL \
+            --security-opt no-new-privileges --memory 4g --pids-limit 1024 -v "$PWD/data:/input:ro" \
+            file-judges:run judge --root /input --request /input/request.json --schemas /opt/schemas \
+            > report/report.json 2> report/judge.log || code=$?
+          echo "$code" > report/judge-exit.txt
+
+      # The judges' exit 1 (a part is not sound) is a result and stays in the sealed report.
+      - name: Show how many files were answered, nothing else
+        if: always()
+        run: |
+          python3 -I - data/request.json report <<'PY'
+          import json, sys
+          from pathlib import Path
+          try:
+              request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+              folder = Path(sys.argv[2])
+              report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+              code = int((folder / "judge-exit.txt").read_text())
+              asked = {f["path"] for f in request["files"]}
+              answered = {f["path"] for f in report["files"] if f["sha256"]} & asked
+              exam = report["exam"]["passed"] is True
+              print("files: asked=%d answered=%d" % (len(asked), len(answered)))
+              print("exam: passed" if exam else "exam: not passed")
+              done = code in (0, 1) and exam and answered == asked
+          except Exception:
+              done = False
+          print("verdict: judged" if done else "verdict: not judged")
+          sys.exit(0 if done else 1)
+          PY
+
+      - name: Record the machine
+        if: always()
+        env:
+          WANTED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p report
+          python3 -I - report/machine.json <<'EOF'
+          import json, os, platform, sys
+          json.dump({"image_os": os.environ.get("ImageOS"), "image_version": os.environ.get("ImageVersion"),
+                     "kernel": platform.release(), "cpus": os.cpu_count(), "run_id": os.environ.get("GITHUB_RUN_ID"),
+                     "ref": os.environ.get("WANTED_REF"), "digest": os.environ.get("DIGEST")},
+                    open(sys.argv[1], "w"), indent=1, sort_keys=True)
+          EOF
+
+      - name: Encrypt the report
+        id: seal
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
+            -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
+            || { echo "::error::certs/benchmark-results.pem is missing from this repository"; exit 1; }
+          mkdir -p sealed
+          python3 -I sealer.py seal --src report --cert results-cert.pem --cert-sha256 "$CERT_SHA256" \
+            --dest sealed/leg.cms > /dev/null 2>&1 || { echo "::error::the report could not be sealed"; exit 1; }
+          rm -rf report data pack context repo results-cert.pem sealer.py
+
+      - name: Name the artifact
+        id: name
+        if: always()
+        run: |
+          echo "value=bench-leg-judges-${DIGEST:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the encrypted report (kept 5 days)
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: ${{ steps.name.outputs.value }}
+          path: sealed/leg.cms
+          if-no-files-found: error
+          retention-days: 5
