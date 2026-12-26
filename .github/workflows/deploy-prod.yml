@@ -51,8 +51,8 @@ jobs:
       - name: Guard - the digest input is a SHA-256
         shell: bash
         env:
-          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
-          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ secrets.CEPH_PROD_BUCKET }}
         run: |
           # Masked before any step uses them; the host alone too, as an error text may name it.
           host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
@@ -139,14 +139,14 @@ jobs:
 
       - name: Sync to the production Ceph bucket, with delete (no file-content logging)
         env:
-          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
-          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ secrets.CEPH_PROD_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
           if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
-            echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_PROD_BUCKET are not set on the production environment."
+            echo "::error::secrets.CEPH_ENDPOINT_URL / secrets.CEPH_PROD_BUCKET are not set on the production environment."
             exit 1
           fi
           # From here on the bucket may differ from releases/live.json.
@@ -165,8 +165,8 @@ jobs:
         id: rollback
         if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && env.PREVIOUS_PROD_DIGEST != '' && env.PREVIOUS_PROD_DIGEST != inputs.digest
         env:
-          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
-          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ secrets.CEPH_PROD_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
           BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
