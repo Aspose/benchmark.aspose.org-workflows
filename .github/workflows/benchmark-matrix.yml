@@ -61,6 +61,11 @@ on:
         required: false
         default: "all"
         type: string
+      sessions:
+        description: "timed packs: all, or a comma list of the pack's session numbers (B32: on at least 2 days)"
+        required: false
+        default: "all"
+        type: string
 
 permissions:
   contents: read
@@ -84,6 +89,7 @@ jobs:
       COMPETITOR: ${{ inputs.competitor }}
       ENVIRONMENTS: ${{ inputs.environments }}
       RUNTIME_VERSIONS: ${{ inputs.runtime_versions }}
+      SESSIONS: ${{ inputs.sessions }}
     steps:
       - name: Check the inputs
         shell: bash
@@ -95,6 +101,7 @@ jobs:
           done
           [[ "$ENVIRONMENTS" =~ ^[a-z0-9,-]+$ ]] || { echo "::error::environments must be all or a comma list"; exit 1; }
           [[ "$RUNTIME_VERSIONS" =~ ^[a-z0-9.,]+$ ]] || { echo "::error::runtime_versions must be all or a comma list"; exit 1; }
+          [[ "$SESSIONS" =~ ^(all|[0-9]+(,[0-9]+)*)$ ]] || { echo "::error::sessions must be all or a comma list of numbers"; exit 1; }
 
       - name: Fetch the pack and check its digest
         shell: bash
@@ -120,7 +127,7 @@ jobs:
           set -euo pipefail
           python3 -I bench/tools/cli/pack_benchmark.py matrix --dir bench \
             --family "$FAMILY" --platform "$PLATFORM" --competitor "$COMPETITOR" \
-            --environments "$ENVIRONMENTS" --runtime-versions "$RUNTIME_VERSIONS" \
+            --environments "$ENVIRONMENTS" --runtime-versions "$RUNTIME_VERSIONS" --sessions "$SESSIONS" \
             --github-output "$GITHUB_OUTPUT"
           rm -rf pack bench
 
