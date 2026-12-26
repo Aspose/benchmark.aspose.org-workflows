@@ -61,19 +61,29 @@ jobs:
             echo "::error::the storage endpoint or bucket secret is empty in this environment"; exit 1
           fi
 
-      # The checkout names a file in the home folder of the runner's account; this repository's logs are public.
-      - name: Keep the home folder of the runner's account out of the log
+      # This repository's logs are public and this job runs on the owner's PC. Before any step can print one, its
+      # folders are masked in every spelling. The runner takes the mask lines out of the log, so no value shows.
+      - name: Keep the runner's local folders out of the log
         shell: bash
         run: |
-          for home in "${USERPROFILE:-}" "${HOME:-}"; do
-            [ "${#home}" -gt 3 ] || continue
-            printf '::add-mask::%s\n' "$home" "${home//\\//}" "${home//\\/\\\\}"
+          for folder in "${USERPROFILE:-}" "${HOME:-}" "${RUNNER_TEMP:-}" "${RUNNER_TOOL_CACHE:-}" \
+            "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" "${RUNNER_WORKSPACE%[\\/]*}"; do
+            [ "${#folder}" -gt 3 ] || continue
+            forward="${folder//\\//}"
+            printf '::add-mask::%s\n' "$folder" "$forward" "${folder//\\/\\\\}" "${forward//\//\\}"
+            if [[ "$forward" =~ ^([A-Za-z]):(/.*)$ ]]; then
+              drive="${BASH_REMATCH[1]}"
+              printf '::add-mask::/%s%s\n' "${drive,,}" "${BASH_REMATCH[2]}"
+            fi
           done
 
       - name: Checkout (this repository only, to read/write releases/live.json)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 1
+          # No token stays in the folder, and the account's own git settings are neither read nor named.
+          persist-credentials: false
+          set-safe-directory: false
 
       - name: Guard - required secret present
         run: |
@@ -161,6 +171,8 @@ jobs:
           upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Record the rollback in releases/live.json (swap digest/previous)
+        env:
+          PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           CURRENT="$(cat releases/live.json)"
@@ -176,7 +188,10 @@ jobs:
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json
           git commit -m "rollback: $TARGET_ENV -> $PREVIOUS_DIGEST"
-          git push origin HEAD:main
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN:-}" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin HEAD:main
 
       - name: Purge the CDN cache of the QA site
         if: (success() || failure() || cancelled()) && env.SYNC_STARTED == '1'
@@ -214,19 +229,29 @@ jobs:
             echo "::error::the storage endpoint or bucket secret is empty in this environment"; exit 1
           fi
 
-      # The checkout names a file in the home folder of the runner's account; this repository's logs are public.
-      - name: Keep the home folder of the runner's account out of the log
+      # This repository's logs are public and this job runs on the owner's PC. Before any step can print one, its
+      # folders are masked in every spelling. The runner takes the mask lines out of the log, so no value shows.
+      - name: Keep the runner's local folders out of the log
         shell: bash
         run: |
-          for home in "${USERPROFILE:-}" "${HOME:-}"; do
-            [ "${#home}" -gt 3 ] || continue
-            printf '::add-mask::%s\n' "$home" "${home//\\//}" "${home//\\/\\\\}"
+          for folder in "${USERPROFILE:-}" "${HOME:-}" "${RUNNER_TEMP:-}" "${RUNNER_TOOL_CACHE:-}" \
+            "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" "${RUNNER_WORKSPACE%[\\/]*}"; do
+            [ "${#folder}" -gt 3 ] || continue
+            forward="${folder//\\//}"
+            printf '::add-mask::%s\n' "$folder" "$forward" "${folder//\\/\\\\}" "${forward//\//\\}"
+            if [[ "$forward" =~ ^([A-Za-z]):(/.*)$ ]]; then
+              drive="${BASH_REMATCH[1]}"
+              printf '::add-mask::/%s%s\n' "${drive,,}" "${BASH_REMATCH[2]}"
+            fi
           done
 
       - name: Checkout (this repository only, to read/write releases/live.json)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 1
+          # No token stays in the folder, and the account's own git settings are neither read nor named.
+          persist-credentials: false
+          set-safe-directory: false
 
       - name: Guard - required secret present
         run: |
@@ -300,6 +325,8 @@ jobs:
           upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Record the rollback in releases/live.json (swap digest/previous)
+        env:
+          PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           CURRENT="$(cat releases/live.json)"
@@ -315,4 +342,7 @@ jobs:
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json
           git commit -m "rollback: $TARGET_ENV -> $PREVIOUS_DIGEST"
-          git push origin HEAD:main
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN:-}" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin HEAD:main
