@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Purge the QA site from the CDN, for deploy-qa.yml and the QA rollback. Production is never purged here.
-# BUNNY_CDN_KEY and BUNNY_PURGE_API_URL (the address without a query), both secrets, come from the environment.
+# BUNNY_CDN_KEY and BUNNY_PURGE_API_URL, both secrets, come from the environment. The address holds no query,
+# or exactly ?async=true.
 # Neither is written in this repository. The runner masks a secret everywhere, its env listing included; the
 # add-mask lines also hide a value that reached this script another way.
 # The source of this file is tools/workflows/scripts/cdn_purge.sh in the benchmark repository; its
@@ -22,9 +23,15 @@ if [ -z "$api" ]; then
   echo "::warning::CDN not purged: the secret BUNNY_PURGE_API_URL is not set."
   exit 0
 fi
+# The owner's command ends in this query, which is added below. Without it the address is a new string,
+# which the runner does not mask on its own.
+if [[ "$api" == *"?async=true" ]]; then
+  api="${api%"?async=true"}"
+  echo "::add-mask::$api"
+fi
 # Plain http only to this machine, for the tests.
 case "$api" in
-  *\?*) echo "::error::CDN not purged: BUNNY_PURGE_API_URL must not hold a query."; exit 1 ;;
+  *\?*) echo "::error::CDN not purged: BUNNY_PURGE_API_URL must not hold a query other than async=true."; exit 1 ;;
   https://* | http://127.0.0.1:*) ;;
   *) echo "::error::CDN not purged: BUNNY_PURGE_API_URL is not an https address."; exit 1 ;;
 esac
