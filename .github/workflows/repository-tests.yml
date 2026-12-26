@@ -1,0 +1,170 @@
+# tools/workflows/repository-tests.yml
+#
+# The source of this file is kept in the benchmark repository; it lives in the public workflows repository and
+# runs from there. It runs the repository tests of the private benchmark repository, which are too long for that
+# repository's billed minutes (its check repository-tests, report only).
+#
+# THIS REPOSITORY IS PUBLIC, SO ITS LOGS AND ARTIFACTS ARE PUBLIC. Therefore:
+#   - the checkout is a quiet git fetch, not actions/checkout, which prints commit subjects and branch names;
+#   - every output of private code goes to a file, never to the log;
+#   - the log and the step summary show only the tested commit and the counts: no test name, traceback or path;
+#   - the full report is encrypted for certs/benchmark-results.pem and is the only artifact.
+#
+# Needs in the workflows repository: the secret BENCHMARK_REPO_TOKEN (Contents: read on the benchmark
+# repository), the variable BENCHMARK_RESULTS_CERT_SHA256 and certs/benchmark-results.pem.
+# Started every night and on demand (workflow_dispatch, or a repository_dispatch the lead sends), never per push.
+# The benchmark repository holds no token that writes here.
+name: Repository tests
+
+run-name: "Repository tests"
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "The commit of the benchmark repository (full SHA); empty: the head of main"
+        required: false
+        default: ""
+        type: string
+  repository_dispatch:
+    types: [repository-tests]
+  schedule:
+    - cron: "17 1 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repository-tests
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: "Repository tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+      CERT_SHA256: ${{ vars.BENCHMARK_RESULTS_CERT_SHA256 }}
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the commit (quietly; the token is not kept)
+        id: fetch
+        env:
+          TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          WANTED_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+        run: |
+          set -euo pipefail
+          [ -z "$WANTED_SHA" ] || [[ "$WANTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha is not a full commit SHA"; exit 1; }
+          [ -n "${TOKEN:-}" ] || { echo "::error::BENCHMARK_REPO_TOKEN is not set"; exit 1; }
+          AUTH="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          # The trap and not `{ ...; } || ...`: inside such a group `set -e` does not apply.
+          exec 3>&1
+          trap 'echo "::error::the commit could not be fetched" >&3' ERR
+          {
+            git init -q repo
+            git -C repo remote add origin "https://github.com/$PRIVATE_REPO.git"
+            git -C repo fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+            git -C repo checkout -q -B main "${WANTED_SHA:-refs/remotes/origin/main}"
+          } > /dev/null 2>&1
+          echo "commit=$(git -C repo rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          cp repo/tools/cli/pack_benchmark.py "$RUNNER_TEMP/sealer.py"
+          echo "sealer_sha256=$(sha256sum "$RUNNER_TEMP/sealer.py" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up what the tests need (quietly)
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/report"
+          # The trap and not `{ ...; } || ...`: a failed checksum or install must stop the step.
+          exec 3>&1
+          trap 'echo "::error::the setup failed; the report holds the reason" >&3' ERR
+          {
+            HUGO_VERSION="$(sed -n '1p' tools/hugo-version.txt)"
+            EXPECTED_SHA256="$(sed -n '2p' tools/hugo-version.txt)"
+            curl -sL --fail -o "$RUNNER_TEMP/hugo.tar.gz" \
+              "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/hugo_extended_${HUGO_VERSION}_linux-amd64.tar.gz"
+            echo "${EXPECTED_SHA256}  $RUNNER_TEMP/hugo.tar.gz" | sha256sum -c -
+            mkdir -p "$RUNNER_TEMP/hugo-bin"
+            tar -xzf "$RUNNER_TEMP/hugo.tar.gz" -C "$RUNNER_TEMP/hugo-bin" hugo
+            echo "$RUNNER_TEMP/hugo-bin" >> "$GITHUB_PATH"
+            python -m pip install pytest==9.1.1 pytest-xdist==3.9.0 jsonschema==4.26.0 pyyaml==6.0.3 -r tools/skills/verification-recount/requirements.txt
+            python -I -B tools/skills/verification-recount/fetch_schemas.py --out "$RUNNER_TEMP/ooxml-schemas"
+          } > "$RUNNER_TEMP/report/setup.log" 2>&1
+
+      - name: Run the tests (output to a file only)
+        id: tests
+        working-directory: repo
+        env:
+          OOXML_SCHEMA_DIR: ${{ runner.temp }}/ooxml-schemas
+        run: |
+          set -uo pipefail
+          code=0
+          # Unset: a test or a tool under test must not write into the public summary or outputs.
+          env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE \
+            timeout 80m python -B -m pytest -q -p no:cacheprovider tests -n auto --dist loadfile --durations=50 \
+            --junitxml="$RUNNER_TEMP/report/junit.xml" > "$RUNNER_TEMP/report/pytest.log" 2>&1 || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - name: Show the counts and nothing else
+        if: always() && steps.tests.outcome == 'success'
+        env:
+          PYTEST_CODE: ${{ steps.tests.outputs.code }}
+          COMMIT: ${{ steps.fetch.outputs.commit }}
+        run: |
+          python -I - "$RUNNER_TEMP/report/junit.xml" "$PYTEST_CODE" <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          try:
+              root = ET.parse(sys.argv[1]).getroot()
+              suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+              n = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "failures", "errors", "skipped")}
+          except Exception:
+              print("::error::pytest wrote no report that can be read")
+              sys.exit(1)
+          passed = n["tests"] - n["failures"] - n["errors"] - n["skipped"]
+          lines = ["commit=" + os.environ["COMMIT"],
+                   "tests=%d passed=%d failed=%d errors=%d skipped=%d" % (n["tests"], passed, n["failures"], n["errors"], n["skipped"])]
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n\n".join(lines) + "\n")
+          # Report only: failed tests leave the run green; a run that did not finish does not.
+          if sys.argv[2] not in ("0", "1") or not n["tests"]:
+              print("::error::pytest did not finish its run")
+              sys.exit(1)
+          PY
+
+      - name: Encrypt the full report
+        id: seal
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEALER_SHA256: ${{ steps.fetch.outputs.sealer_sha256 }}
+        run: |
+          set -euo pipefail
+          # The tests ran in this job: the copy made before them is run only if it is still the same.
+          [ -n "${SEALER_SHA256:-}" ] && [ "$(sha256sum "$RUNNER_TEMP/sealer.py" | cut -d' ' -f1)" = "$SEALER_SHA256" ] \
+            || { echo "::error::the sealer changed during the run"; exit 1; }
+          [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
+            -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
+            || { echo "::error::certs/benchmark-results.pem is missing from this repository"; exit 1; }
+          mkdir -p sealed
+          python -I "$RUNNER_TEMP/sealer.py" seal --src "$RUNNER_TEMP/report" --cert results-cert.pem \
+            --cert-sha256 "$CERT_SHA256" --dest sealed/leg.cms > /dev/null 2>&1 \
+            || { echo "::error::the report could not be sealed"; exit 1; }
+          rm -rf "$RUNNER_TEMP/report" repo
+
+      - name: Upload the encrypted report (kept 5 days)
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: repository-tests-report
+          path: sealed/leg.cms
+          if-no-files-found: error
+          retention-days: 5
