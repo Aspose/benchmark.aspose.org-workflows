@@ -47,7 +47,7 @@ jobs:
       - name: Guard - the digest input is a SHA-256
         shell: bash
         env:
-          STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_QA_ENDPOINT_URL }}
           STORAGE_BUCKET: ${{ secrets.CEPH_QA_BUCKET }}
         run: |
           # Masked before any step uses them; the host alone too, as an error text may name it.
@@ -133,14 +133,14 @@ jobs:
 
       - name: Sync the previous release back to the target bucket (no file-content logging)
         env:
-          STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_QA_ENDPOINT_URL }}
           STORAGE_BUCKET: ${{ secrets.CEPH_QA_BUCKET }}
         run: |
           set -euo pipefail
           export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_QA_ACCESS_KEY_ID }}"
           export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}"
           if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
-            echo "::error::secrets.CEPH_ENDPOINT_URL / secrets.CEPH_QA_BUCKET are not set."
+            echo "::error::secrets.CEPH_QA_ENDPOINT_URL / secrets.CEPH_QA_BUCKET are not set."
             exit 1
           fi
           echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
