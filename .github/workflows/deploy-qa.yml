@@ -46,8 +46,8 @@ name: Deploy to QA
 # * CDN cache: HTML pages are uploaded with a short Cache-Control
 #   (scripts/s3_upload.sh), and after every upload to QA, a rollback
 #   included, scripts/cdn_purge.sh purges the QA site. It needs
-#   secrets.BUNNY_CDN_KEY and vars.BUNNY_PURGE_API_URL; without one it says
-#   so and does not purge. A purge answered outside 2xx fails the run.
+#   the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL; a QA run without one
+#   fails before anything is uploaded. A purge answered outside 2xx fails the run.
 #   Production is not purged.
 on:
   workflow_dispatch:
@@ -92,6 +92,19 @@ jobs:
           set -euo pipefail
           if [ -z "${{ secrets.BENCHMARK_REPO_TOKEN }}" ]; then
             echo "::error::secrets.BENCHMARK_REPO_TOKEN is not set on the qa environment. See this workflow's own header comment for the concrete design; it must be a fine-grained PAT with read-only access to ${PRIVATE_REPO}'s Releases, not GITHUB_TOKEN."
+            exit 1
+          fi
+
+      # Before anything is uploaded: without the key and the address the CDN would keep serving old pages.
+      # Only whether each is there reaches this step, so neither value is in its log.
+      - name: Guard - the CDN purge can run
+        env:
+          CDN_KEY_SET: ${{ secrets.BUNNY_CDN_KEY != '' }}
+          CDN_ADDRESS_SET: ${{ secrets.BUNNY_PURGE_API_URL != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$CDN_KEY_SET" != "true" ] || [ "$CDN_ADDRESS_SET" != "true" ]; then
+            echo "::error::the CDN cannot be purged: set the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL. Nothing was uploaded."
             exit 1
           fi
 
@@ -155,7 +168,7 @@ jobs:
       - name: Purge the CDN cache of the QA site
         env:
           BUNNY_CDN_KEY: ${{ secrets.BUNNY_CDN_KEY }}
-          BUNNY_PURGE_API_URL: ${{ vars.BUNNY_PURGE_API_URL }}
+          BUNNY_PURGE_API_URL: ${{ secrets.BUNNY_PURGE_API_URL }}
         run: bash scripts/cdn_purge.sh
 
       - name: Post-deploy leak scan (tools/cli/leak_scan.py --url), crawling the live QA site
@@ -201,7 +214,7 @@ jobs:
         if: (failure() || cancelled()) && steps.rollback.outcome != 'skipped'
         env:
           BUNNY_CDN_KEY: ${{ secrets.BUNNY_CDN_KEY }}
-          BUNNY_PURGE_API_URL: ${{ vars.BUNNY_PURGE_API_URL }}
+          BUNNY_PURGE_API_URL: ${{ secrets.BUNNY_PURGE_API_URL }}
         run: bash scripts/cdn_purge.sh
 
       # A failed first deploy, or a failed rollback: nothing is deleted from

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Purge the QA site from the CDN, for deploy-qa.yml and the QA rollback. Production is never purged here.
-# BUNNY_CDN_KEY (a secret) and BUNNY_PURGE_API_URL (a variable: the address without a query) come from
-# the environment. Neither is written in this repository.
+# BUNNY_CDN_KEY and BUNNY_PURGE_API_URL (the address without a query), both secrets, come from the environment.
+# Neither is written in this repository. The runner masks a secret everywhere, its env listing included; the
+# add-mask lines also hide a value that reached this script another way.
 # The source of this file is tools/workflows/scripts/cdn_purge.sh in the benchmark repository; its
 # tests are there.
 set -euo pipefail
@@ -15,8 +16,10 @@ if [ -z "$key" ]; then
   exit 0
 fi
 echo "::add-mask::$key"
+# Before any use: whatever shows the address later in this job is masked.
+if [ -n "$api" ]; then echo "::add-mask::$api"; fi
 if [ -z "$api" ]; then
-  echo "::warning::CDN not purged: the variable BUNNY_PURGE_API_URL is not set."
+  echo "::warning::CDN not purged: the secret BUNNY_PURGE_API_URL is not set."
   exit 0
 fi
 # Plain http only to this machine, for the tests.

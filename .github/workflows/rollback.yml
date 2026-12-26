@@ -81,6 +81,19 @@ jobs:
             exit 1
           fi
 
+      # Before anything is uploaded: without the key and the address the CDN would keep serving old pages.
+      # Only whether each is there reaches this step, so neither value is in its log.
+      - name: Guard - the CDN purge can run
+        env:
+          CDN_KEY_SET: ${{ secrets.BUNNY_CDN_KEY != '' }}
+          CDN_ADDRESS_SET: ${{ secrets.BUNNY_PURGE_API_URL != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$CDN_KEY_SET" != "true" ] || [ "$CDN_ADDRESS_SET" != "true" ]; then
+            echo "::error::the CDN cannot be purged: set the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL. Nothing was uploaded."
+            exit 1
+          fi
+
       - name: Guard - confirm the live digest and find the previous one
         run: |
           set -euo pipefail
@@ -165,7 +178,7 @@ jobs:
         if: (success() || failure() || cancelled()) && env.SYNC_STARTED == '1'
         env:
           BUNNY_CDN_KEY: ${{ secrets.BUNNY_CDN_KEY }}
-          BUNNY_PURGE_API_URL: ${{ vars.BUNNY_PURGE_API_URL }}
+          BUNNY_PURGE_API_URL: ${{ secrets.BUNNY_PURGE_API_URL }}
         run: bash scripts/cdn_purge.sh
 
   rollback-production:
