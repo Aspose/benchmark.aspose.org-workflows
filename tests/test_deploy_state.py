@@ -292,7 +292,7 @@ class DigestGuardTest(TempCase):
         self.assertTrue(first["name"].startswith("Guard - the digest"), (path.name, job))
         script = self.tmp / "guard.sh"
         script.write_text(first["run"], encoding="utf-8", newline="\n")
-        env = dict(os.environ, DIGEST_INPUT=value)
+        env = dict(os.environ, DIGEST_INPUT=value, STORAGE_ENDPOINT="placeholder", STORAGE_BUCKET="placeholder")
         return subprocess.run([BASH, script.as_posix()], env=env, capture_output=True, cwd=self.tmp).returncode
 
     def test_only_a_sha256_passes_and_no_script_pastes_the_input(self):
