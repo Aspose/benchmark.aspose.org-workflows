@@ -167,7 +167,8 @@ class Workflow(TempCase):
         write_site(bucket, {"preexisting.html": "x"})
         shutil.copytree(ROOT / "scripts", work / "scripts")
         env = {"SITE_DIR": site.as_posix(), "RUNNER_TEMP": (self.tmp / "rt").as_posix(),
-               "BENCHMARK_REPO_TOKEN": "placeholder", "PRIVATE_REPO": "placeholder", "DIGEST_INPUT": "new"}
+               "BENCHMARK_REPO_TOKEN": "placeholder", "PRIVATE_REPO": "placeholder", "DIGEST_INPUT": "new",
+               "STORAGE_ENDPOINT": "placeholder", "STORAGE_BUCKET": "placeholder"}
         prefix = "PREVIOUS_QA_DIGEST" if "qa" in name else "PREVIOUS_PROD_DIGEST"
         env[prefix] = previous
         github_env = self.tmp / "github_env"

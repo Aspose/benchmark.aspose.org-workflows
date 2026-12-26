@@ -30,14 +30,12 @@ name: Deploy to QA
 #   credential-provisioning action outside the scope of these workflow files); this
 #   workflow fails fast with a clear message if it is missing rather than
 #   silently doing nothing.
-# * vars.CEPH_ENDPOINT_URL, vars.CEPH_QA_BUCKET: the Ceph RGW S3 endpoint
-#   and the QA bucket name. The exact endpoint URL and bucket naming
-#   convention are not yet fixed anywhere in this project's design, so
-#   these are read as repository/environment variables rather than
-#   guessed literals; they must be set (Settings -> Environments -> qa ->
-#   Variables) before this workflow can actually sync anything. The two
-#   Ceph QA access-key secrets this workflow needs already exist on this
-#   repository as of this writing.
+# * vars.CEPH_ENDPOINT_URL, vars.CEPH_QA_BUCKET (deploy-prod.yml:
+#   CEPH_PROD_BUCKET): the Ceph RGW S3 endpoint and the bucket names. This
+#   repository's logs are public: scripts get them through env only, and the
+#   first step of each job masks them and the endpoint's host. GitHub still
+#   prints a variable in the header of that first step; only a secret is
+#   masked there.
 # * Content-Security-Policy / noindex response headers: BunnyCDN sits in
 #   front of both hosts and likely supports setting custom response
 #   headers via its Edge Rules feature -- but that capability was NOT
@@ -79,7 +77,15 @@ jobs:
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
+        env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_QA_BUCKET }}
         run: |
+          # Masked before any step uses them; the host alone too, as an error text may name it.
+          host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
+          for value in "${STORAGE_ENDPOINT:-}" "${host%%/*}" "${STORAGE_BUCKET:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
           [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
 
       - name: Checkout (this repository only, to read/write releases/live.json)
@@ -152,18 +158,20 @@ jobs:
 
       - name: Sync to the QA Ceph bucket, with delete (no file-content logging)
         env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_QA_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "${{ vars.CEPH_QA_BUCKET }}" ]; then
+          if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
             echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_QA_BUCKET are not set on the qa environment. See this workflow's own header comment."
             exit 1
           fi
           # From here on the bucket may differ from releases/live.json.
           echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
           . scripts/s3_upload.sh
-          upload_release "$SITE_DIR" "${{ vars.CEPH_QA_BUCKET }}" "${{ vars.CEPH_ENDPOINT_URL }}"
+          upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Purge the CDN cache of the QA site
         env:
@@ -191,6 +199,8 @@ jobs:
         id: rollback
         if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && env.PREVIOUS_QA_DIGEST != '' && env.PREVIOUS_QA_DIGEST != inputs.digest
         env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_QA_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_QA_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}
           BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
@@ -208,7 +218,7 @@ jobs:
           tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/rollback/site.tar.zst" -C "$RUNNER_TEMP/rollback-site"
           printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/rollback-site/robots.txt"
           . scripts/s3_upload.sh
-          upload_release "$RUNNER_TEMP/rollback-site" "${{ vars.CEPH_QA_BUCKET }}" "${{ vars.CEPH_ENDPOINT_URL }}"
+          upload_release "$RUNNER_TEMP/rollback-site" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Purge the CDN cache of the QA site after a rollback
         if: (failure() || cancelled()) && steps.rollback.outcome != 'skipped'

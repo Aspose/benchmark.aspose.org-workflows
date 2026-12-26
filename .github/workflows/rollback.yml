@@ -65,7 +65,15 @@ jobs:
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
+        env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_QA_BUCKET }}
         run: |
+          # Masked before any step uses them; the host alone too, as an error text may name it.
+          host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
+          for value in "${STORAGE_ENDPOINT:-}" "${host%%/*}" "${STORAGE_BUCKET:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
           [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
 
       - name: Checkout (this repository only, to read/write releases/live.json)
@@ -143,18 +151,20 @@ jobs:
           echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
 
       - name: Sync the previous release back to the target bucket (no file-content logging)
+        env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_QA_BUCKET }}
         run: |
           set -euo pipefail
           export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_QA_ACCESS_KEY_ID }}"
           export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}"
-          BUCKET="${{ vars.CEPH_QA_BUCKET }}"
-          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "$BUCKET" ]; then
-            echo "::error::vars.CEPH_ENDPOINT_URL / the target bucket variable are not set."
+          if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
+            echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_QA_BUCKET are not set."
             exit 1
           fi
           echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
           . scripts/s3_upload.sh
-          upload_release "$SITE_DIR" "${BUCKET}" "${{ vars.CEPH_ENDPOINT_URL }}"
+          upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Record the rollback in releases/live.json (swap digest/previous)
         run: |
@@ -194,7 +204,15 @@ jobs:
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
+        env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
         run: |
+          # Masked before any step uses them; the host alone too, as an error text may name it.
+          host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
+          for value in "${STORAGE_ENDPOINT:-}" "${host%%/*}" "${STORAGE_BUCKET:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
           [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
 
       - name: Checkout (this repository only, to read/write releases/live.json)
@@ -259,17 +277,19 @@ jobs:
           echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
 
       - name: Sync the previous release back to the target bucket (no file-content logging)
+        env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
         run: |
           set -euo pipefail
           export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}"
           export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}"
-          BUCKET="${{ vars.CEPH_PROD_BUCKET }}"
-          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "$BUCKET" ]; then
-            echo "::error::vars.CEPH_ENDPOINT_URL / the target bucket variable are not set."
+          if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
+            echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_PROD_BUCKET are not set."
             exit 1
           fi
           . scripts/s3_upload.sh
-          upload_release "$SITE_DIR" "${BUCKET}" "${{ vars.CEPH_ENDPOINT_URL }}"
+          upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Record the rollback in releases/live.json (swap digest/previous)
         run: |

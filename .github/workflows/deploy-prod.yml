@@ -50,7 +50,15 @@ jobs:
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
+        env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
         run: |
+          # Masked before any step uses them; the host alone too, as an error text may name it.
+          host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
+          for value in "${STORAGE_ENDPOINT:-}" "${host%%/*}" "${STORAGE_BUCKET:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
           [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
 
       - name: Checkout (this repository only, to read/write releases/live.json)
@@ -131,18 +139,20 @@ jobs:
 
       - name: Sync to the production Ceph bucket, with delete (no file-content logging)
         env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${{ vars.CEPH_ENDPOINT_URL }}" ] || [ -z "${{ vars.CEPH_PROD_BUCKET }}" ]; then
+          if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
             echo "::error::vars.CEPH_ENDPOINT_URL / vars.CEPH_PROD_BUCKET are not set on the production environment."
             exit 1
           fi
           # From here on the bucket may differ from releases/live.json.
           echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
           . scripts/s3_upload.sh
-          upload_release "$SITE_DIR" "${{ vars.CEPH_PROD_BUCKET }}" "${{ vars.CEPH_ENDPOINT_URL }}"
+          upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       - name: Smoke test (home page + 3 pages)
         run: |
@@ -155,6 +165,8 @@ jobs:
         id: rollback
         if: (failure() || cancelled()) && env.SYNC_STARTED == '1' && env.PREVIOUS_PROD_DIGEST != '' && env.PREVIOUS_PROD_DIGEST != inputs.digest
         env:
+          STORAGE_ENDPOINT: ${{ vars.CEPH_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ vars.CEPH_PROD_BUCKET }}
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}
           BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
@@ -170,7 +182,7 @@ jobs:
             -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/rollback/site.tar.zst"
           tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/rollback/site.tar.zst" -C "$RUNNER_TEMP/rollback-site"
           . scripts/s3_upload.sh
-          upload_release "$RUNNER_TEMP/rollback-site" "${{ vars.CEPH_PROD_BUCKET }}" "${{ vars.CEPH_ENDPOINT_URL }}"
+          upload_release "$RUNNER_TEMP/rollback-site" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
       # A failed first deploy, or a failed rollback: nothing is deleted from
       # the bucket. live.json keeps the last good digest and gains `failed`.
