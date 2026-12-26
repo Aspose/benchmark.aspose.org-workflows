@@ -1,0 +1,218 @@
+# Source of .github/workflows/benchmark-matrix.yml in the public workflows repository
+# (Aspose/benchmark.aspose.org-workflows). Kept here with its tests (PT-D20, blueprint B11; closes D050).
+# Copying it there is a separate, reviewed step of the lead; this repository never runs it.
+#
+# What it does (B11, Pilot.md Section 50 "Clean machines"):
+#   * Started only by `workflow_dispatch` (the lead, through the skill execution-benchmark-run).
+#   * Fetches bench-<digest>.tar.zst from the private release archive (release bench-<digest> of the
+#     private repository) with the read-only token secret BENCHMARK_REPO_TOKEN, checks that its SHA-256 equals
+#     the digest it was asked for, unpacks it and checks every file against the pack's manifest.
+#   * Plans the legs from the product record inside the pack: one job per applicable environment and
+#     runtime version, on the GitHub-hosted machine of that environment (linux-x64 ubuntu-latest,
+#     windows-x64 windows-latest, macos-arm64 macos-latest). One job is one session (B32).
+#   * Runs the leg program of the pack. Its output goes into files, never into the log.
+#   * Seals the output with `openssl cms` (AES-256-GCM) for the certificate certs/benchmark-results.pem of this
+#     repository (a public certificate; only the lead's machine holds its key) and uploads only the
+#     sealed file, kept 5 days. The plain output is deleted before the upload.
+#
+# Needs in the workflows repository: the secret BENCHMARK_REPO_TOKEN (exists, B13), the file
+# certs/benchmark-results.pem and the repository variable BENCHMARK_RESULTS_CERT_SHA256 (its SHA-256),
+# both made by the lead from a key pair whose private key never leaves the lead's machine.
+#
+# Limits: the leg program withholds the workflow-command files (GITHUB_ENV, GITHUB_PATH, GITHUB_OUTPUT,
+# GITHUB_STEP_SUMMARY, GITHUB_STATE) and the run's tokens from installed packages and the session, so they
+# cannot change later steps' PATH or variables that way. They still run as the same user as every later
+# step of the job and could change files outside the leg's folders (for example a program the seal step
+# finds on PATH); the sealer's SHA-256 check stops a changed sealer, nothing more. The seal uses
+# AES-256-GCM, so a sealed file changed afterwards fails to decrypt.
+#
+# What it does not do: no checkout of any repository, no self-hosted runner, no pull_request or
+# workflow_run trigger, no echo of an input, an output or a path. The second-stage interoperability job
+# of B11 is not here: its files are sealed and only the lead can open them (reported as an open point).
+name: Benchmark matrix
+run-name: "bench ${{ inputs.family }}/${{ inputs.platform }}/${{ inputs.competitor }} ${{ inputs.digest }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "SHA-256 of bench-<digest>.tar.zst in the private release archive"
+        required: true
+        type: string
+      family:
+        description: "Family slug the pack was made for, for example slides"
+        required: true
+        type: string
+      platform:
+        description: "Platform slug the pack was made for, for example python"
+        required: true
+        type: string
+      competitor:
+        description: "Competitor adapter folder the pack was made for, for example python-pptx"
+        required: true
+        type: string
+      environments:
+        description: "all, or a comma list of environments of the product record (linux-x64 first, Section 50)"
+        required: false
+        default: "all"
+        type: string
+      runtime_versions:
+        description: "all, or a comma list of runtime versions of the product record"
+        required: false
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "benchmark-matrix-${{ inputs.digest }}"
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: "Check the pack and plan the legs"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+      DIGEST: ${{ inputs.digest }}
+      FAMILY: ${{ inputs.family }}
+      PLATFORM: ${{ inputs.platform }}
+      COMPETITOR: ${{ inputs.competitor }}
+      ENVIRONMENTS: ${{ inputs.environments }}
+      RUNTIME_VERSIONS: ${{ inputs.runtime_versions }}
+    steps:
+      - name: Check the inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::digest is not a SHA-256"; exit 1; }
+          for v in "$FAMILY" "$PLATFORM" "$COMPETITOR"; do
+            [[ "$v" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "::error::family, platform and competitor must be slugs"; exit 1; }
+          done
+          [[ "$ENVIRONMENTS" =~ ^[a-z0-9,-]+$ ]] || { echo "::error::environments must be all or a comma list"; exit 1; }
+          [[ "$RUNTIME_VERSIONS" =~ ^[a-z0-9.,]+$ ]] || { echo "::error::runtime_versions must be all or a comma list"; exit 1; }
+
+      - name: Fetch the pack and check its digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${GH_TOKEN:-}" ] || { echo "::error::BENCHMARK_REPO_TOKEN is not set"; exit 1; }
+          mkdir -p pack bench
+          gh release download "bench-$DIGEST" --repo "$PRIVATE_REPO" --pattern "bench-$DIGEST.tar.zst" --dir pack > /dev/null 2>&1 \
+            || { echo "::error::the pack of this digest could not be fetched"; exit 1; }
+          if command -v sha256sum > /dev/null; then actual="$(sha256sum "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"
+          else actual="$(shasum -a 256 "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"; fi
+          [ "$actual" = "$DIGEST" ] || { echo "::error::the pack's SHA-256 differs from the digest asked for"; exit 1; }
+          zstd -d -q -c "pack/bench-$DIGEST.tar.zst" > pack/bench.tar
+          python3 -I -c "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" pack/bench.tar bench
+          python3 -I bench/tools/cli/pack_benchmark.py check-tree --dir bench
+
+      - name: Plan the legs from the product record in the pack
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I bench/tools/cli/pack_benchmark.py matrix --dir bench \
+            --family "$FAMILY" --platform "$PLATFORM" --competitor "$COMPETITOR" \
+            --environments "$ENVIRONMENTS" --runtime-versions "$RUNTIME_VERSIONS" \
+            --github-output "$GITHUB_OUTPUT"
+          rm -rf pack bench
+
+  leg:
+    name: "${{ matrix.leg_id }}"
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+      DIGEST: ${{ inputs.digest }}
+      LEG_ID: ${{ matrix.leg_id }}
+      CERT_SHA256: ${{ vars.BENCHMARK_RESULTS_CERT_SHA256 }}
+    steps:
+      # The interpreter under test goes into the runner's tool cache only (update-environment: false),
+      # so no later step lists its folder. A version that cannot be installed leaves no interpreter;
+      # the leg program then records the environment as not supported, with this attempt as evidence.
+      - name: Install the runtime under test
+        id: runtime
+        if: matrix.runtime_kind == 'cpython'
+        continue-on-error: true
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ matrix.runtime_version }}
+          update-environment: false
+
+      - name: Fetch the pack and check its digest
+        id: fetch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p pack bench
+          gh release download "bench-$DIGEST" --repo "$PRIVATE_REPO" --pattern "bench-$DIGEST.tar.zst" --dir pack > /dev/null 2>&1 \
+            || { echo "::error::the pack of this digest could not be fetched"; exit 1; }
+          if command -v sha256sum > /dev/null; then actual="$(sha256sum "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"
+          else actual="$(shasum -a 256 "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"; fi
+          [ "$actual" = "$DIGEST" ] || { echo "::error::the pack's SHA-256 differs from the digest asked for"; exit 1; }
+          PY="$(command -v python3 || command -v python)"
+          zstd -d -q -c "pack/bench-$DIGEST.tar.zst" > pack/bench.tar
+          "$PY" -I -c "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" pack/bench.tar bench
+          "$PY" -I bench/tools/cli/pack_benchmark.py check-tree --dir bench
+          # The sealer is copied out of the checked pack before any installed package or session runs,
+          # and the seal step runs this copy only if its SHA-256 is unchanged.
+          mkdir -p sealer
+          cp bench/tools/cli/pack_benchmark.py sealer/pack_benchmark.py
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          echo "sealer_sha256=$sealer" >> "$GITHUB_OUTPUT"
+
+      - name: Run the leg (its output goes to files only)
+        shell: bash
+        env:
+          SEED: ${{ github.run_id }}
+          RUNTIME_SETUP: ${{ steps.runtime.outcome }}
+        run: |
+          set -uo pipefail
+          PY="$(command -v python3 || command -v python)"
+          mkdir -p out
+          "$PY" -I bench/tools/skills/execution-benchmark-run/benchmark_leg.py \
+            --bench bench --leg-id "$LEG_ID" --seed "$SEED" --out out --work leg-work --runtime-setup "$RUNTIME_SETUP" > out/leg-stdout.txt 2> out/leg-stderr.txt
+          echo "$?" > out/leg-exit-code.txt
+          echo "leg program finished"
+
+      - name: Seal the output for the lead's certificate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEALER_SHA256: ${{ steps.fetch.outputs.sealer_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
+          mkdir -p sealed
+          gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
+            -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
+            || { echo "::error::certs/benchmark-results.pem is missing from this repository"; exit 1; }
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          [ -n "${SEALER_SHA256:-}" ] && [ "$sealer" = "$SEALER_SHA256" ] || { echo "::error::the sealer changed during the leg"; exit 1; }
+          PY="$(command -v python3 || command -v python)"
+          "$PY" -I sealer/pack_benchmark.py seal --src out --cert results-cert.pem \
+            --cert-sha256 "$CERT_SHA256" --dest sealed/leg.cms
+          rm -rf out leg-work bench pack sealer results-cert.pem
+
+      - name: Upload the sealed leg (kept 5 days)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-leg-${{ matrix.leg_id }}
+          path: sealed/leg.cms
+          if-no-files-found: error
+          retention-days: 5
