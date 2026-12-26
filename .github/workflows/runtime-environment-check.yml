@@ -11,6 +11,10 @@
 # and dispatches this workflow with the digest. This repository is PUBLIC: every output of the pack goes to a
 # file, and each leg uploads only leg.cms, encrypted for certs/benchmark-results.pem. Needs the secret
 # BENCHMARK_REPO_TOKEN and the variable BENCHMARK_RESULTS_CERT_SHA256. workflow_dispatch only.
+#
+# One job per system, because each has its own max-parallel: Linux 6, Windows 2, macOS 1, so one run takes at
+# most 6 jobs at once of the organisation's limit. GitHub has no YAML anchors: the three step lists are the same
+# (tests/runtimes/test_runtime_environment_check_workflow.py).
 on:
   workflow_dispatch:
     inputs:
@@ -27,9 +31,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  run-runtime-on-environment:
+  linux:
     name: "${{ matrix.runtime }} on ${{ matrix.environment }}"
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       PRIVATE_REPO: "Aspose/benchmark.aspose.org"
@@ -40,34 +44,14 @@ jobs:
       ENVIRONMENT_LABEL: ${{ matrix.environment }}
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
         include:
           - environment: linux-x64
-            os: ubuntu-latest
             runtime: python
           - environment: linux-x64
-            os: ubuntu-latest
             runtime: java
           - environment: linux-x64
-            os: ubuntu-latest
-            runtime: net
-          - environment: windows-x64
-            os: windows-latest
-            runtime: python
-          - environment: windows-x64
-            os: windows-latest
-            runtime: java
-          - environment: windows-x64
-            os: windows-latest
-            runtime: net
-          - environment: macos-arm64
-            os: macos-latest
-            runtime: python
-          - environment: macos-arm64
-            os: macos-latest
-            runtime: java
-          - environment: macos-arm64
-            os: macos-latest
             runtime: net
     steps:
       - name: Guard - the digest input is a SHA-256
@@ -76,6 +60,7 @@ jobs:
           [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
 
       - name: Fetch the pack and check its digest
+        id: fetch
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
@@ -93,6 +78,9 @@ jobs:
           "$PY" -I -c "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" pack/bench.tar bench
           "$PY" -I bench/tools/cli/pack_benchmark.py check-tree --dir bench
           cp bench/tools/cli/pack_benchmark.py sealer/pack_benchmark.py
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          echo "sealer_sha256=$sealer" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python (matches the pinned 3.13 line of benchmarks/runtimes/python/runtime.json)
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
@@ -130,12 +118,250 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SEALER_SHA256: ${{ steps.fetch.outputs.sealer_sha256 }}
         run: |
           set -euo pipefail
           [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
             -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
             || { echo "::error::certs/benchmark-results.pem is missing from this repository"; exit 1; }
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          [ -n "${SEALER_SHA256:-}" ] && [ "$sealer" = "$SEALER_SHA256" ] || { echo "::error::the sealer changed during the leg"; exit 1; }
+          code="$(cat out/leg-exit-code.txt)"
+          mkdir -p sealed
+          PY="$(command -v python3 || command -v python)"
+          "$PY" -I sealer/pack_benchmark.py seal --src out --cert results-cert.pem \
+            --cert-sha256 "$CERT_SHA256" --dest sealed/leg.cms
+          rm -rf out bench pack sealer results-cert.pem
+          echo "LEG_EXIT=$code" >> "$GITHUB_ENV"
+
+      - name: Upload the sealed leg (kept 5 days)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: "runtime-environment-${{ matrix.runtime }}-${{ matrix.environment }}"
+          path: sealed/leg.cms
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Fail the leg the runner rejected
+        shell: bash
+        run: test "$LEG_EXIT" = "0"
+
+  windows:
+    name: "${{ matrix.runtime }} on ${{ matrix.environment }}"
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+      DIGEST_INPUT: ${{ inputs.digest }}
+      DIGEST: ${{ inputs.digest }}
+      CERT_SHA256: ${{ vars.BENCHMARK_RESULTS_CERT_SHA256 }}
+      RUNTIME: ${{ matrix.runtime }}
+      ENVIRONMENT_LABEL: ${{ matrix.environment }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - environment: windows-x64
+            runtime: python
+          - environment: windows-x64
+            runtime: java
+          - environment: windows-x64
+            runtime: net
+    steps:
+      - name: Guard - the digest input is a SHA-256
+        shell: bash
+        run: |
+          [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
+
+      - name: Fetch the pack and check its digest
+        id: fetch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${GH_TOKEN:-}" ] || { echo "::error::BENCHMARK_REPO_TOKEN is not set"; exit 1; }
+          mkdir -p pack bench sealer out
+          gh release download "bench-$DIGEST" --repo "$PRIVATE_REPO" --pattern "bench-$DIGEST.tar.zst" --dir pack > /dev/null 2>&1 \
+            || { echo "::error::the pack of this digest could not be fetched"; exit 1; }
+          if command -v sha256sum > /dev/null; then actual="$(sha256sum "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"
+          else actual="$(shasum -a 256 "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"; fi
+          [ "$actual" = "$DIGEST" ] || { echo "::error::the pack's SHA-256 differs from the digest asked for"; exit 1; }
+          PY="$(command -v python3 || command -v python)"
+          zstd -d -q -c "pack/bench-$DIGEST.tar.zst" > pack/bench.tar
+          "$PY" -I -c "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" pack/bench.tar bench
+          "$PY" -I bench/tools/cli/pack_benchmark.py check-tree --dir bench
+          cp bench/tools/cli/pack_benchmark.py sealer/pack_benchmark.py
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          echo "sealer_sha256=$sealer" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python (matches the pinned 3.13 line of benchmarks/runtimes/python/runtime.json)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Set up JDK (Temurin 21, as benchmarks/runtimes/java/runtime.json declares)
+        if: matrix.runtime == 'java'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up .NET SDK (pinned by the pack's global.json)
+        if: matrix.runtime == 'net'
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: bench/benchmarks/runtimes/net/global.json
+
+      - name: Run the no-op adapter through the unchanged runner (output to files only)
+        shell: bash
+        run: |
+          set -uo pipefail
+          code=0
+          {
+            python -I -m pip install --no-deps -r bench/benchmarks/runtimes/python/requirements.lock.txt &&
+            python -I bench/benchmarks/runtimes/python/ci_record_environment.py \
+              --runtime "$RUNTIME" --environment-label "$ENVIRONMENT_LABEL" \
+              --manifest-out "out/environment-manifest-$RUNTIME.json" --verdict-out "out/runner-verdict-$RUNTIME.json"
+          } > out/leg-log.txt 2>&1 || code=$?
+          echo "$code" > out/leg-exit-code.txt
+          echo "leg program finished with exit $code"
+
+      - name: Seal the output for the lead's certificate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEALER_SHA256: ${{ steps.fetch.outputs.sealer_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
+            -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
+            || { echo "::error::certs/benchmark-results.pem is missing from this repository"; exit 1; }
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          [ -n "${SEALER_SHA256:-}" ] && [ "$sealer" = "$SEALER_SHA256" ] || { echo "::error::the sealer changed during the leg"; exit 1; }
+          code="$(cat out/leg-exit-code.txt)"
+          mkdir -p sealed
+          PY="$(command -v python3 || command -v python)"
+          "$PY" -I sealer/pack_benchmark.py seal --src out --cert results-cert.pem \
+            --cert-sha256 "$CERT_SHA256" --dest sealed/leg.cms
+          rm -rf out bench pack sealer results-cert.pem
+          echo "LEG_EXIT=$code" >> "$GITHUB_ENV"
+
+      - name: Upload the sealed leg (kept 5 days)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: "runtime-environment-${{ matrix.runtime }}-${{ matrix.environment }}"
+          path: sealed/leg.cms
+          if-no-files-found: error
+          retention-days: 5
+
+      - name: Fail the leg the runner rejected
+        shell: bash
+        run: test "$LEG_EXIT" = "0"
+
+  macos:
+    name: "${{ matrix.runtime }} on ${{ matrix.environment }}"
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+      DIGEST_INPUT: ${{ inputs.digest }}
+      DIGEST: ${{ inputs.digest }}
+      CERT_SHA256: ${{ vars.BENCHMARK_RESULTS_CERT_SHA256 }}
+      RUNTIME: ${{ matrix.runtime }}
+      ENVIRONMENT_LABEL: ${{ matrix.environment }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - environment: macos-arm64
+            runtime: python
+          - environment: macos-arm64
+            runtime: java
+          - environment: macos-arm64
+            runtime: net
+    steps:
+      - name: Guard - the digest input is a SHA-256
+        shell: bash
+        run: |
+          [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
+
+      - name: Fetch the pack and check its digest
+        id: fetch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "${GH_TOKEN:-}" ] || { echo "::error::BENCHMARK_REPO_TOKEN is not set"; exit 1; }
+          mkdir -p pack bench sealer out
+          gh release download "bench-$DIGEST" --repo "$PRIVATE_REPO" --pattern "bench-$DIGEST.tar.zst" --dir pack > /dev/null 2>&1 \
+            || { echo "::error::the pack of this digest could not be fetched"; exit 1; }
+          if command -v sha256sum > /dev/null; then actual="$(sha256sum "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"
+          else actual="$(shasum -a 256 "pack/bench-$DIGEST.tar.zst" | cut -d' ' -f1)"; fi
+          [ "$actual" = "$DIGEST" ] || { echo "::error::the pack's SHA-256 differs from the digest asked for"; exit 1; }
+          PY="$(command -v python3 || command -v python)"
+          zstd -d -q -c "pack/bench-$DIGEST.tar.zst" > pack/bench.tar
+          "$PY" -I -c "import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" pack/bench.tar bench
+          "$PY" -I bench/tools/cli/pack_benchmark.py check-tree --dir bench
+          cp bench/tools/cli/pack_benchmark.py sealer/pack_benchmark.py
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          echo "sealer_sha256=$sealer" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python (matches the pinned 3.13 line of benchmarks/runtimes/python/runtime.json)
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Set up JDK (Temurin 21, as benchmarks/runtimes/java/runtime.json declares)
+        if: matrix.runtime == 'java'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up .NET SDK (pinned by the pack's global.json)
+        if: matrix.runtime == 'net'
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          global-json-file: bench/benchmarks/runtimes/net/global.json
+
+      - name: Run the no-op adapter through the unchanged runner (output to files only)
+        shell: bash
+        run: |
+          set -uo pipefail
+          code=0
+          {
+            python -I -m pip install --no-deps -r bench/benchmarks/runtimes/python/requirements.lock.txt &&
+            python -I bench/benchmarks/runtimes/python/ci_record_environment.py \
+              --runtime "$RUNTIME" --environment-label "$ENVIRONMENT_LABEL" \
+              --manifest-out "out/environment-manifest-$RUNTIME.json" --verdict-out "out/runner-verdict-$RUNTIME.json"
+          } > out/leg-log.txt 2>&1 || code=$?
+          echo "$code" > out/leg-exit-code.txt
+          echo "leg program finished with exit $code"
+
+      - name: Seal the output for the lead's certificate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEALER_SHA256: ${{ steps.fetch.outputs.sealer_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
+            -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
+            || { echo "::error::certs/benchmark-results.pem is missing from this repository"; exit 1; }
+          if command -v sha256sum > /dev/null; then sealer="$(sha256sum sealer/pack_benchmark.py | cut -d' ' -f1)"
+          else sealer="$(shasum -a 256 sealer/pack_benchmark.py | cut -d' ' -f1)"; fi
+          [ -n "${SEALER_SHA256:-}" ] && [ "$sealer" = "$SEALER_SHA256" ] || { echo "::error::the sealer changed during the leg"; exit 1; }
           code="$(cat out/leg-exit-code.txt)"
           mkdir -p sealed
           PY="$(command -v python3 || command -v python)"

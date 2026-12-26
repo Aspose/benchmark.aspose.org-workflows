@@ -7,12 +7,13 @@
 # THIS REPOSITORY IS PUBLIC, SO ITS LOGS AND ARTIFACTS ARE PUBLIC. Therefore:
 #   - the checkout is a quiet git fetch, not actions/checkout, which prints commit subjects and branch names;
 #   - every output of private code goes to a file, never to the log;
-#   - the log shows one line of counts: no test name, traceback or path;
+#   - the log and the step summary show only the tested commit and the counts: no test name, traceback or path;
 #   - the full report is encrypted for certs/benchmark-results.pem and is the only artifact.
 #
 # Needs in the workflows repository: the secret BENCHMARK_REPO_TOKEN (Contents: read on the benchmark
 # repository), the variable BENCHMARK_RESULTS_CERT_SHA256 and certs/benchmark-results.pem.
-# Started on demand, every night, and by the benchmark repository after a push to main (repository_dispatch).
+# Started every night and on demand (workflow_dispatch, or a repository_dispatch the lead sends), never per push.
+# The benchmark repository holds no token that writes here.
 name: Repository tests
 
 run-name: "Repository tests"
@@ -52,6 +53,7 @@ jobs:
           python-version: "3.12"
 
       - name: Fetch the commit (quietly; the token is not kept)
+        id: fetch
         env:
           TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
           WANTED_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
@@ -62,19 +64,27 @@ jobs:
           AUTH="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
           echo "::add-mask::$AUTH"
           export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          # The trap and not `{ ...; } || ...`: inside such a group `set -e` does not apply.
+          exec 3>&1
+          trap 'echo "::error::the commit could not be fetched" >&3' ERR
           {
             git init -q repo
             git -C repo remote add origin "https://github.com/$PRIVATE_REPO.git"
             git -C repo fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
             git -C repo checkout -q -B main "${WANTED_SHA:-refs/remotes/origin/main}"
-          } > /dev/null 2>&1 || { echo "::error::the commit could not be fetched"; exit 1; }
+          } > /dev/null 2>&1
+          echo "commit=$(git -C repo rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           cp repo/tools/cli/pack_benchmark.py "$RUNNER_TEMP/sealer.py"
+          echo "sealer_sha256=$(sha256sum "$RUNNER_TEMP/sealer.py" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Set up what the tests need (quietly)
         working-directory: repo
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/report"
+          # The trap and not `{ ...; } || ...`: a failed checksum or install must stop the step.
+          exec 3>&1
+          trap 'echo "::error::the setup failed; the report holds the reason" >&3' ERR
           {
             HUGO_VERSION="$(sed -n '1p' tools/hugo-version.txt)"
             EXPECTED_SHA256="$(sed -n '2p' tools/hugo-version.txt)"
@@ -84,9 +94,9 @@ jobs:
             mkdir -p "$RUNNER_TEMP/hugo-bin"
             tar -xzf "$RUNNER_TEMP/hugo.tar.gz" -C "$RUNNER_TEMP/hugo-bin" hugo
             echo "$RUNNER_TEMP/hugo-bin" >> "$GITHUB_PATH"
-            python -m pip install pytest pytest-xdist==3.9.0 jsonschema==4.26.0 pyyaml==6.0.3 -r tools/skills/verification-recount/requirements.txt
+            python -m pip install pytest==9.1.1 pytest-xdist==3.9.0 jsonschema==4.26.0 pyyaml==6.0.3 -r tools/skills/verification-recount/requirements.txt
             python -I -B tools/skills/verification-recount/fetch_schemas.py --out "$RUNNER_TEMP/ooxml-schemas"
-          } > "$RUNNER_TEMP/report/setup.log" 2>&1 || { echo "::error::the setup failed; the report holds the reason"; exit 1; }
+          } > "$RUNNER_TEMP/report/setup.log" 2>&1
 
       - name: Run the tests (output to a file only)
         id: tests
@@ -106,9 +116,10 @@ jobs:
         if: always() && steps.tests.outcome == 'success'
         env:
           PYTEST_CODE: ${{ steps.tests.outputs.code }}
+          COMMIT: ${{ steps.fetch.outputs.commit }}
         run: |
           python -I - "$RUNNER_TEMP/report/junit.xml" "$PYTEST_CODE" <<'PY'
-          import sys, xml.etree.ElementTree as ET
+          import os, sys, xml.etree.ElementTree as ET
           try:
               root = ET.parse(sys.argv[1]).getroot()
               suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
@@ -117,7 +128,11 @@ jobs:
               print("::error::pytest wrote no report that can be read")
               sys.exit(1)
           passed = n["tests"] - n["failures"] - n["errors"] - n["skipped"]
-          print("tests=%d passed=%d failed=%d errors=%d skipped=%d" % (n["tests"], passed, n["failures"], n["errors"], n["skipped"]))
+          lines = ["commit=" + os.environ["COMMIT"],
+                   "tests=%d passed=%d failed=%d errors=%d skipped=%d" % (n["tests"], passed, n["failures"], n["errors"], n["skipped"])]
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n\n".join(lines) + "\n")
           # Report only: failed tests leave the run green; a run that did not finish does not.
           if sys.argv[2] not in ("0", "1") or not n["tests"]:
               print("::error::pytest did not finish its run")
@@ -129,8 +144,12 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
+          SEALER_SHA256: ${{ steps.fetch.outputs.sealer_sha256 }}
         run: |
           set -euo pipefail
+          # The tests ran in this job: the copy made before them is run only if it is still the same.
+          [ -n "${SEALER_SHA256:-}" ] && [ "$(sha256sum "$RUNNER_TEMP/sealer.py" | cut -d' ' -f1)" = "$SEALER_SHA256" ] \
+            || { echo "::error::the sealer changed during the run"; exit 1; }
           [[ "${CERT_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the variable BENCHMARK_RESULTS_CERT_SHA256 is not set"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/contents/certs/benchmark-results.pem?ref=$GITHUB_SHA" \
             -H "Accept: application/vnd.github.raw" > results-cert.pem 2> /dev/null \
