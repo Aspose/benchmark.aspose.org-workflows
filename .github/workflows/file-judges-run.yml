@@ -137,16 +137,25 @@ jobs:
               folder = Path(sys.argv[2])
               report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
               code = int((folder / "judge-exit.txt").read_text())
-              asked = {f["path"] for f in request["files"]}
-              answered = {f["path"] for f in report["files"] if f["sha256"]} & asked
+              asked, got = [f["path"] for f in request["files"]], report["files"]
+              # a file is answered only when every part asked of it has a verdict
+              without = {p for p in asked}
+              if len(got) == len(asked):
+                  without = {a["path"] for a, g in zip(request["files"], got)
+                             if g["path"] != a["path"] or not set(a["asked"]) <= set(g["parts"])
+                             or any(p["verdict"] not in ("sound", "broken", "differ") for p in g["parts"].values())}
+              answered = len(set(asked)) - len(without)
               exam = report["exam"]["passed"] is True
-              print("files: asked=%d answered=%d" % (len(asked), len(answered)))
+              print("files: asked=%d answered=%d without_verdict=%d" % (len(set(asked)), answered, len(without)))
               print("exam: passed" if exam else "exam: not passed")
-              done = code in (0, 1) and exam and answered == asked
+              if code not in (0, 1) or not exam or not answered:
+                  state = "not judged"
+              else:
+                  state = "judged in part" if without else "judged"
           except Exception:
-              done = False
-          print("verdict: judged" if done else "verdict: not judged")
-          sys.exit(0 if done else 1)
+              state = "not judged"
+          print("verdict: " + state)
+          sys.exit(0 if state == "judged" else 1)
           PY
 
       - name: Record the machine
