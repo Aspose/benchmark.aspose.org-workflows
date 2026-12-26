@@ -10,6 +10,9 @@
 #   * Plans the legs from the product record inside the pack: one job per applicable environment and
 #     runtime version, on the GitHub-hosted machine of that environment (linux-x64 ubuntu-latest,
 #     windows-x64 windows-latest, macos-arm64 macos-latest). One job is one session (B32).
+#   * At most 6 of its jobs run at once, whatever is dispatched (3 Linux, 2 Windows, 1 macOS), so that the
+#     organisation's free plan keeps room for the other workflows: each job holds a slot (a concurrency group
+#     of its machine type, queue: max, nothing waiting is cancelled). The plan job gives each leg its slot.
 #   * Runs the leg program of the pack. Its output goes into files, never into the log.
 #   * Seals the output with `openssl cms` (AES-256-GCM) for the certificate certs/benchmark-results.pem of this
 #     repository (a public certificate; only the lead's machine holds its key) and uploads only the
@@ -79,6 +82,10 @@ jobs:
     name: "Check the pack and plan the legs"
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    concurrency:
+      group: hosted-linux-0
+      queue: max
+      cancel-in-progress: false
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     env:
@@ -139,8 +146,13 @@ jobs:
     needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
+    concurrency:
+      group: hosted-${{ matrix.slot }}
+      queue: max
+      cancel-in-progress: false
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       PRIVATE_REPO: "Aspose/benchmark.aspose.org"
