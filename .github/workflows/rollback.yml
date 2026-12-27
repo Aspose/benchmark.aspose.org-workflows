@@ -309,6 +309,15 @@ jobs:
           fi
           echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
 
+      # A QA-only build (B14) may show pages the live site must not (owner, 2026-12-27).
+      - name: Guard - a QA-only build never goes to production
+        run: |
+          set -euo pipefail
+          if [ -e "$SITE_DIR/qa-only.txt" ]; then
+            echo "::error::this release holds qa-only.txt, the mark of a QA-only build -- refusing to put it on production."
+            exit 1
+          fi
+
       - name: Sync the previous release back to the target bucket (no file-content logging)
         env:
           STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}

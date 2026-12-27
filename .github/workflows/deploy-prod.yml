@@ -154,6 +154,15 @@ jobs:
             exit 1
           fi
 
+      # A QA-only build (B14) may show pages the live site must not (owner, 2026-12-27).
+      - name: Guard - a QA-only build never goes to production
+        run: |
+          set -euo pipefail
+          if [ -e "$SITE_DIR/qa-only.txt" ]; then
+            echo "::error::this release holds qa-only.txt, the mark of a QA-only build -- refusing to put it on production."
+            exit 1
+          fi
+
       - name: Record the currently-live production digest, before overwriting it
         run: |
           set -euo pipefail
