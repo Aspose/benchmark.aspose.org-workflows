@@ -1,15 +1,9 @@
 {
   "qa": {
-    "digest": "150e0fc178a4a2a2eae7659cd785876b31276c9000137c592d9418842832b132",
-    "previous": "06fe08139d5f2ad574dd2e4b17abab50c56f478fab52ea3c5038e09b3ea9c739",
-    "deployed_at": "2026-12-28T05:32:31Z",
-    "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/52231494519",
-    "failed": {
-      "digest": "66260528498ba656f92354f13fddd6431368b4ffbcedcec2f6ba539b43dc51b7",
-      "failed_at": "2026-12-28T15:04:24Z",
-      "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/52320761490",
-      "bucket": "not restored: it may hold all or part of this digest"
-    }
+    "digest": "66260528498ba656f92354f13fddd6431368b4ffbcedcec2f6ba539b43dc51b7",
+    "previous": "150e0fc178a4a2a2eae7659cd785876b31276c9000137c592d9418842832b132",
+    "deployed_at": "2026-12-28T15:13:06Z",
+    "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/52321996168"
   },
   "production": {
     "digest": null,
