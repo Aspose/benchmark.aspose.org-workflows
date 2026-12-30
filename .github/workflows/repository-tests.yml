@@ -51,6 +51,14 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13" # the line benchmarks/runtimes/python/locked_environment.py pins
+          # The runner prints every variable an action exports before each later step; these would be folders.
+          update-environment: false
+
+      - name: Put that Python on PATH
+        run: |
+          set -euo pipefail
+          PYTHON_BIN="$(ls -d "$RUNNER_TOOL_CACHE"/Python/3.13.*/x64/bin | sort -V | tail -n 1)"
+          echo "$PYTHON_BIN" >> "$GITHUB_PATH"
 
       - name: Fetch the commit (quietly; the token is not kept)
         id: fetch
@@ -99,6 +107,11 @@ jobs:
             # adapters' adapter.json (and the dependencies they need), without resolving anything newer.
             python -m pip install --no-deps --require-hashes -r benchmarks/adapters/python/openpyxl/requirements.lock.txt
             python -m pip install --no-deps --require-hashes -r benchmarks/adapters/python/aspose-cells-foss/requirements.lock.txt
+            # The PDF renderer aspose-cells-foss names as a separate install, at the versions of the hosted checks
+            # (benchmarks/hosted/cells_python), with the system libraries it loads.
+            python -m pip install --no-deps --require-hashes -r benchmarks/hosted/cells_python/requirements.lock.txt
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libegl1 libgl1 libfontconfig1
             python -m pip install --no-deps python-pptx==1.0.2 aspose-slides-foss==26.8.0 lxml==6.1.3 pillow==13.0.0 typing_extensions==4.16.0 XlsxWriter==3.3.6
             python -I -B tools/skills/verification-recount/fetch_schemas.py --out "$RUNNER_TEMP/ooxml-schemas"
           } > "$RUNNER_TEMP/report/setup.log" 2>&1
@@ -106,10 +119,9 @@ jobs:
       - name: Run the tests (output to a file only)
         id: tests
         working-directory: repo
-        env:
-          OOXML_SCHEMA_DIR: ${{ runner.temp }}/ooxml-schemas
         run: |
           set -uo pipefail
+          export OOXML_SCHEMA_DIR="$RUNNER_TEMP/ooxml-schemas" # not in env: the runner would print the folder
           code=0
           # Unset: a test or a tool under test must not write into the public summary or outputs.
           env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE \
