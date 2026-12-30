@@ -22,6 +22,15 @@ on:
         description: "The digest currently believed to be live for that environment (safety check: must match releases/live.json, or this run refuses to proceed)"
         required: true
         type: string
+      reason:
+        description: "Why: wrong-claim takes the replaced release off for good (B28)"
+        required: true
+        type: choice
+        options: ["wrong-claim", "failed-check"]
+      correction:
+        description: "For wrong-claim: the ids of the correction records (e.g. 20261225-1), separated by spaces"
+        required: false
+        type: string
 
 permissions:
   contents: write # to commit releases/live.json back to this repository only
@@ -30,6 +39,7 @@ env:
   # The dispatch input reaches the shell only through the environment, after the guard step.
   DIGEST_INPUT: ${{ inputs.digest }}
   PRIVATE_REPO: "Aspose/benchmark.aspose.org"
+  PROD_BASE_URL: "https://benchmark.aspose.org"
 
 jobs:
   rollback-qa:
@@ -253,6 +263,14 @@ jobs:
           persist-credentials: false
           set-safe-directory: false
 
+      - name: Read releases/live.json as it is now (B28)
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+
       - name: Guard - required secret present
         run: |
           set -euo pipefail
@@ -277,6 +295,11 @@ jobs:
           fi
           if [ -z "$PREVIOUS" ]; then
             echo "::error::no previous digest is recorded for $ENV; there is nothing to roll back to."
+            exit 1
+          fi
+          if [ "$ENV" = "production" ] && \
+             jq -e --arg d "$PREVIOUS" '.production.taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
+            echo "::error::the previous release $PREVIOUS is in taken_off: withdraw the page with a takedown-only release instead (B28)."
             exit 1
           fi
           echo "PREVIOUS_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
@@ -318,7 +341,33 @@ jobs:
             exit 1
           fi
 
+      - name: Check again at the moment of the sync (B28)
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          PUSH_TOKEN: ${{ github.token }}
+          REASON: ${{ inputs.reason }}
+          CORRECTION: ${{ inputs.correction }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          cp releases/live.json "$RUNNER_TEMP/live-before.json"
+          if [ "$(jq -r '.production.digest // empty' releases/live.json)" != "$DIGEST_INPUT" ] || \
+             [ "$(jq -r '.production.previous // empty' releases/live.json)" != "$PREVIOUS_DIGEST" ] || \
+             jq -e --arg d "$PREVIOUS_DIGEST" '.production.taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
+            echo "::error::releases/live.json changed while this run waited. Nothing was uploaded."
+            exit 1
+          fi
+          fetch_release_site "$DIGEST_INPUT" "$RUNNER_TEMP/replaced"
+          fetch_corrections "$RUNNER_TEMP/corrections"
+          # For a wrong claim the put-back release must differ where the correction record says the claim is (B28).
+          if [ "$REASON" = "wrong-claim" ]; then
+            python3 scripts/live_releases.py claim --corrections "$RUNNER_TEMP/corrections" \
+              --records "${CORRECTION:-}" --old "$RUNNER_TEMP/replaced" --new "$SITE_DIR"
+          fi
+
       - name: Sync the previous release back to the target bucket (no file-content logging)
+        id: sync
         env:
           STORAGE_ENDPOINT: ${{ secrets.CEPH_ENDPOINT_URL }}
           STORAGE_BUCKET: ${{ secrets.CEPH_PROD_BUCKET }}
@@ -333,11 +382,25 @@ jobs:
           . scripts/s3_upload.sh
           upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
 
-      - name: Record the rollback in releases/live.json (swap digest/previous)
-        env:
-          PUSH_TOKEN: ${{ github.token }}
+      - name: Smoke test (home page + 3 pages)
+        id: smoke
         run: |
           set -euo pipefail
+          python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${PROD_BASE_URL}"
+
+      # Runs after a failed smoke test too: the bucket holds the previous release, and live.json must say so. The
+      # replaced release then waits in `to_take_off` for the next passed smoke test.
+      - name: Record the rollback in releases/live.json (swap digest/previous)
+        if: (success() || failure()) && steps.sync.outcome == 'success'
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          SINCE="$(jq -r '.production.deployed_at // empty' releases/live.json)"
           CURRENT="$(cat releases/live.json)"
           echo "$CURRENT" | jq \
             --arg e "$TARGET_ENV" \
@@ -347,6 +410,13 @@ jobs:
             --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
             > releases/live.json
+          # taken_off and removed (B28). taken_off only after a passed smoke test.
+          checks=()
+          if [ "$REASON" = "wrong-claim" ]; then checks+=(--wrong-claim); fi
+          if [ "$SMOKE" = "success" ]; then checks+=(--smoke-passed); fi
+          python3 scripts/live_releases.py record --live releases/live.json --before "$RUNNER_TEMP/live-before.json" \
+            --replaced "$DIGEST_INPUT" --replaced-since "$SINCE" --old "$RUNNER_TEMP/replaced" \
+            --new "$SITE_DIR" --corrections "$RUNNER_TEMP/corrections" "${checks[@]}"
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json
