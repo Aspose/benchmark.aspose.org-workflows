@@ -26,6 +26,10 @@ on:
         description: "SHA-256 digest of the release to deploy (site-<digest>.tar.zst); must already be live on QA"
         required: true
         type: string
+      restores:
+        description: "Removed page addresses this release puts back, separated by spaces (B28); usually empty"
+        required: false
+        type: string
 
 permissions:
   contents: write # to commit releases/live.json back to this repository only
@@ -88,6 +92,14 @@ jobs:
           # No token stays in the folder, and the account's own git settings are neither read nor named.
           persist-credentials: false
           set-safe-directory: false
+
+      - name: Read releases/live.json as it is now (B28)
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
 
       - name: Guard - required secret present
         run: |
@@ -163,11 +175,91 @@ jobs:
             exit 1
           fi
 
-      - name: Record the currently-live production digest, before overwriting it
+      # Until a legal review covers the release the live site is hidden from search engines (Pilot.md Section 53).
+      # A release built before every page carried the mark passes the guards above, so its pages are read here.
+      - name: Guard - a release a search engine may list never goes to production
         run: |
           set -euo pipefail
+          python3 scripts/check_hidden.py --site "$SITE_DIR"
+
+      # The two reports of the live build are assets of the release, each named by its SHA-256 in the notes (B26).
+      # Not asked of the previous release put back, nor of a takedown-only release (B28): for the second the release
+      # that is live is fetched, and check_reports.py makes the takedown check against it.
+      - name: Guard - both reports of the live build passed
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reports"
+          RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${DIGEST}")"
+          jq -r '.body // empty' <<< "$RELEASE_JSON" > "$RUNNER_TEMP/reports/notes.txt"
+          for name in page-checker-live.json coverage-live.json; do
+            URL="$(echo "$RELEASE_JSON" | jq -r --arg name "$name" '.assets[] | select(.name==$name) | .url')"
+            if [ -n "$URL" ]; then
+              curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+                -H "Accept: application/octet-stream" "$URL" -o "$RUNNER_TEMP/reports/$name"
+            fi
+          done
+          LIVE_DIGEST="$(jq -r '.production.digest // empty' releases/live.json)"
+          # The live release deployed again (a repair, B13) with no reports: a takedown-only one, made from the release
+          # `takedown_from` names (a rollback may have changed `previous` since), or else from `previous`.
+          if [ "$LIVE_DIGEST" = "$DIGEST" ]; then
+            LIVE_DIGEST=""
+            if [ ! -f "$RUNNER_TEMP/reports/page-checker-live.json" ]; then
+              LIVE_DIGEST="$(jq -r --arg d "$DIGEST" '.production.takedown_from[$d] // .production.previous // empty' releases/live.json | tr -d '\r')"
+            fi
+          fi
+          if [ -n "$LIVE_DIGEST" ]; then
+            LIVE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${LIVE_DIGEST}")"
+            URL="$(echo "$LIVE_JSON" | jq -r '.assets[] | select(.name=="site-'"${LIVE_DIGEST}"'.tar.zst") | .url')"
+            curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+              -H "Accept: application/octet-stream" "$URL" -o "$RUNNER_TEMP/reports/live.tar.zst"
+            if [ "$(sha256sum < "$RUNNER_TEMP/reports/live.tar.zst" | cut -d' ' -f1)" != "$LIVE_DIGEST" ]; then
+              echo "::error::the release live.json names has another digest"; exit 1
+            fi
+          fi
+          python3 scripts/check_reports.py --folder "$RUNNER_TEMP/reports" --notes "$RUNNER_TEMP/reports/notes.txt" \
+            --live releases/live.json --digest "$DIGEST" --release "$RUNNER_TEMP/release/site.tar.zst" \
+            --from "$RUNNER_TEMP/reports/live.tar.zst" --base-out "$RUNNER_TEMP/reports/takedown-from"
+          if [ -f "$RUNNER_TEMP/reports/takedown-from" ]; then
+            echo "TAKEDOWN_FROM=$(cat "$RUNNER_TEMP/reports/takedown-from")" >> "$GITHUB_ENV"
+          fi
+
+      # On releases/live.json as it is at this moment: the run may have waited while a page was taken down. What the
+      # record after the upload needs is read here too, so that nothing is uploaded when it cannot be read.
+      - name: Check again at the moment of the sync (B28)
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          PUSH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ inputs.digest }}
+          RESTORES: ${{ inputs.restores }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          cp releases/live.json "$RUNNER_TEMP/live-before.json"
+          PUBLISHED="$(private_api "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${DIGEST}" \
+            application/vnd.github+json | jq -r '.published_at // empty' | tr -d '\r')"
+          # The addresses go in on standard input: Git Bash rewrites an argument that starts with / (D517).
+          printf '%s' "${RESTORES:-}" | python3 scripts/live_releases.py check --live releases/live.json \
+            --digest "$DIGEST" --published "$PUBLISHED" --site "$SITE_DIR" --restores -
           PREVIOUS="$(jq -r '.production.digest // empty' releases/live.json)"
           echo "PREVIOUS_PROD_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
+          # A repair deploys the live release again: the release before it stays the one a rollback puts back.
+          RECORD_PREVIOUS="$PREVIOUS"
+          if [ "$PREVIOUS" = "$DIGEST" ]; then
+            RECORD_PREVIOUS="$(jq -r '.production.previous // empty' releases/live.json)"
+          fi
+          echo "RECORD_PREVIOUS_DIGEST=$RECORD_PREVIOUS" >> "$GITHUB_ENV"
+          if [ -n "$PREVIOUS" ] && [ "$PREVIOUS" != "$DIGEST" ]; then
+            fetch_release_site "$PREVIOUS" "$RUNNER_TEMP/replaced"
+            fetch_corrections "$RUNNER_TEMP/corrections"
+          fi
 
       - name: Sync to the production Ceph bucket, with delete (no file-content logging)
         env:
@@ -190,6 +282,14 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${PROD_BASE_URL}"
+
+      # A file that is not a page holds no mark itself: the delivery service must send it (Pilot.md Section 53).
+      # A fault fails the run, and the step below restores the release that was live, as for any failed check after
+      # the upload. On the first live release there is none to restore: confirm the header before that deploy.
+      - name: Check - every file that is not a page is served with noindex
+        run: |
+          set -euo pipefail
+          python3 scripts/check_file_mark.py --site "$SITE_DIR" --base-url "${PROD_BASE_URL}"
 
       # Runs when anything from the sync on failed (sync, leak scan or smoke
       # test) and there is a different, earlier digest to restore.
@@ -224,6 +324,8 @@ jobs:
           PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          . scripts/live_main.sh
+          read_live
           echo "::error::digest ${DIGEST_INPUT} failed and no earlier release was restored. The production bucket is left as uploaded and needs attention; recording this in releases/live.json."
           python3 scripts/deploy_state.py record-failure --env production \
             --digest "${DIGEST_INPUT}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -241,8 +343,20 @@ jobs:
           PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          SINCE="$(jq -r '.production.deployed_at // empty' releases/live.json)"
           python3 scripts/deploy_state.py record-success --env production \
-            --digest "${DIGEST_INPUT}" --previous "${PREVIOUS_PROD_DIGEST}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            --digest "${DIGEST_INPUT}" --previous "${RECORD_PREVIOUS_DIGEST}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # taken_off and removed (B28). The smoke test has passed: a step after a failed one does not run.
+          replaced=()
+          if [ -n "$PREVIOUS_PROD_DIGEST" ] && [ "$PREVIOUS_PROD_DIGEST" != "$DIGEST_INPUT" ]; then
+            replaced=(--replaced "$PREVIOUS_PROD_DIGEST" --replaced-since "$SINCE" --old "$RUNNER_TEMP/replaced"
+              --new "$SITE_DIR" --corrections "$RUNNER_TEMP/corrections")
+          fi
+          # With nothing replaced, a release that still waited for a passed smoke test is taken off now.
+          python3 scripts/live_releases.py record --live releases/live.json --before "$RUNNER_TEMP/live-before.json" \
+            --smoke-passed --takedown-from "${TAKEDOWN_FROM:-}" "${replaced[@]}"
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json
