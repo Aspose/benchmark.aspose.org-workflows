@@ -45,7 +45,7 @@ name: Deploy to QA
 #   included, scripts/cdn_purge.sh purges the QA site. It needs
 #   the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL; a QA run without one
 #   fails before anything is uploaded. A purge answered outside 2xx fails the run.
-#   Production is not purged.
+#   deploy-prod.yml and rollback.yml purge the site they write the same way (D262).
 on:
   workflow_dispatch:
     inputs:
@@ -168,9 +168,14 @@ jobs:
           printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/site/robots.txt"
           echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
 
+      # releases/live.json as it is now: the run may have waited for the runner.
       - name: Record the currently-live QA digest, before overwriting it
+        env:
+          PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          . scripts/live_main.sh
+          read_live
           if [ -f releases/live.json ]; then
             PREVIOUS="$(jq -r '.qa.digest // empty' releases/live.json)"
           else
@@ -274,8 +279,15 @@ jobs:
           PUSH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          cp releases/live.json "$RUNNER_TEMP/live-before.json"
           python3 scripts/deploy_state.py record-success --env qa \
             --digest "${DIGEST_INPUT}" --previous "${PREVIOUS_QA_DIGEST}" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # record-success replaces the whole qa part: the lists of the QA mode are kept, and the digest is noted
+          # as one that QA has taken.
+          python3 scripts/live_releases.py staged --live releases/live.json --before "$RUNNER_TEMP/live-before.json" \
+            --digest "${DIGEST_INPUT}"
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json

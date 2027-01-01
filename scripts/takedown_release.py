@@ -6,12 +6,19 @@
                               [--live-digest <sha256>] [--root <repository>]
 
 `build` makes the release from the one that is live, not from a commit. The only differences it makes:
-the removed pages become a redirect to the nearest page above that stays; files that only removed pages
-used go; links to a removed address go (in a `nav` with their list item, a `link` of the head whole,
+the removed pages become a redirect to the nearest page above that stays; the files of the removed pages go
+(those under their addresses and those they use), except one that a page which stays uses, and except the
+site's own shared files (SHARED); links to a removed address go (in a `nav` with their list item, a `link` of the head whole,
 everywhere else the words stay); the sitemap and the theme's search file lose their entries, and a file
 named by its hash takes its new name. `check` makes the same release again from the live one and the
 removed addresses it reads in the given release, and fails at the first file that is not byte for byte
-that. It also fails when `--from` is not the live release: the digest of --live-digest (what the
+that. Every file that stays is read, of any type: a use is any string in it that, read as an address, is that file,
+whatever the syntax around it. A page, an SVG and a style sheet are read from where they stand; any other file
+(.json, .js, .webmanifest, .md, .htm ...) also from the folder of every page that stays, as a page may be what
+reads it. In doubt the file is kept. An address a script puts together is not seen, so the site's pages write none
+(tests/site/test_takedown_built_site.py). The one exception: the rows of a list of evidence files
+(evidence/files.json and evidence/timed/files.json) are no uses, so a list keeps no file, and it loses the rows of the files that go. The files of a removed page that stay are listed as `kept_files`: they
+are still public. It also fails when `--from` is not the live release: the digest of --live-digest (what the
 `live.json` of the deploy repository names) or, without it, of the newest live release record.
 
 Refused rather than guessed: a release with packed search (B31 step 2; its builder is PT-E17's and does
@@ -56,9 +63,19 @@ REDIRECT = re.compile(re.escape(TEMPLATE).replace(re.escape("{}"), r'([^"<>\s]+)
 VOID = frozenset("area base br col embed hr img input link meta source track wbr".split())
 LINKS = ("a", "area", "link")
 REFERENCES = ("href", "src", "poster", "data")
-TEXT_FILES = (".html", ".xml", ".json", ".js", ".css", ".txt", ".csv", ".md", ".py", ".webmanifest", ".svg")
+TEXT_FILES = (".html", ".htm", ".xml", ".json", ".js", ".css", ".txt", ".csv", ".md", ".py", ".webmanifest", ".svg")
+# The two lists of evidence copies that the projections write; the rows of both are relative to evidence/.
+EVIDENCE_LIST = re.compile(r"((?:^|.*/)evidence)/(?:timed/)?files\.json")
 HASHED = re.compile(r"\.([0-9a-f]{32}|[0-9a-f]{64})(\.[a-z0-9]+)$")
 CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)|@import\s+['\"]([^'\"]+)['\"]")
+TOKEN = re.compile(r"[^\s\"'`<>()\[\]{}=,;|]+")  # what can be one address in any syntax
+# What stands between two quotes: an address with a space, a comma or a bracket in it.
+QUOTED = [re.compile(rf"(?<={q})[^{q}\n]+(?={q})") for q in "\"'`"]
+ESCAPE = re.compile(r"\\(?:u00|x)([0-9a-fA-F]{2})")  # a character written by its number in a script or in JSON
+# A browser reads the addresses in these from the file itself; what another file says may be read from a page.
+OWN_BASE = (".html", ".svg", ".css")
+# Folders of the whole site, not of a page: nothing in them is ever removed.
+SHARED = ("css/", "js/", "fonts/", "webfonts/", "icons/", "third_party/")
 Files = Dict[str, bytes]
 
 
@@ -173,7 +190,12 @@ def pack(files: Files, path: Path) -> str:
     if str(path).endswith(".zst"):
         data = zstd(data, pack=True)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_bytes(data)
+    part = Path(path).with_name(Path(path).name + ".part")
+    try:
+        part.write_bytes(data)
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
     return hashlib.sha256(data).hexdigest()
 
 
@@ -287,24 +309,80 @@ def address(link: str, name: str) -> Optional[str]:
     return path[: -len("index.html")] if path.endswith("/index.html") else path
 
 
-def references(files: Files, name: str) -> set:
-    """The files of the release that file `name` uses, as its links, sources and style sheet say."""
-    links: List[str] = []
+def text_of(data: bytes) -> str:
+    """Any file as text to look for addresses in; bytes that are no text do no harm."""
+    return data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8", errors="replace")
+
+
+def evidence_list(files: Files, name: str) -> Optional[dict]:
+    """The content of a list of evidence files (B13: one row for each copy), else None."""
+    if not EVIDENCE_LIST.fullmatch(name):
+        return None
+    try:
+        data = json.loads(files[name].decode("utf-8"))
+    except ValueError:
+        return None
+    rows = data.get("files") if isinstance(data, dict) else None
+    return data if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else None
+
+
+def readable(files: Files, name: str) -> str:
+    """The text of a file in which a use is looked for: of an evidence list everything but its rows."""
+    data = evidence_list(files, name)
+    if data is None:
+        return text_of(files[name])
+    return json.dumps({key: value for key, value in data.items() if key != "files"}, ensure_ascii=False)
+
+
+def without_rows(files: Files, name: str, gone: set) -> bytes:
+    """An evidence list without the rows of the files in `gone`, written as project_publication.py writes it; a list
+    that loses no row keeps its bytes."""
+    data = evidence_list(files, name)
+    folder = EVIDENCE_LIST.fullmatch(name).group(1)
+    rows = [row for row in data["files"]
+            if not (isinstance(row.get("path"), str) and posixpath.normpath(f"{folder}/{row['path']}") in gone)]
+    if len(rows) == len(data["files"]):
+        return files[name]
+    return (json.dumps({**data, "files": rows}, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def references(files: Files, name: str, pages: Iterable[str] = ()) -> set:
+    """The files of the release that file `name`, of any type, uses: every string in it that, read as an address, is
+    one of them (D149). No syntax and no file type decides what is a use. `pages` are the folders of the pages that
+    stay: a relative address in a file outside OWN_BASE is read from each of them as well."""
+    raw = readable(files, name)
+    text = ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), html.unescape(raw)).replace("\\/", "/")
+    links = TOKEN.findall(text)
+    links += [a or b for a, b in CSS_URL.findall(text)]  # an address with a space or a bracket in it
+    for quoted in QUOTED:
+        links += quoted.findall(text)
     if name.endswith(".html"):
-        for node in parsed(files[name].decode("utf-8", errors="replace")).elements:
-            for key, value in node.attrs.items():
-                if key in REFERENCES or (key.startswith("data-") and value.startswith("/")) or (
-                        key == "content" and value.startswith(("/", BASE))):
-                    links.append(value)
-                elif key == "srcset":
-                    links.extend(part.split()[0] for part in value.split(",") if part.split())
-    elif name.endswith(".css"):
-        links = [a or b for a, b in CSS_URL.findall(files[name].decode("utf-8", errors="replace"))]
-    if name.endswith((".html", ".svg")):  # D149: a url() anywhere in a page or an SVG file uses the file it names
-        text = html.unescape(files[name].decode("utf-8", errors="replace"))
-        links += [a or b for a, b in CSS_URL.findall(text)]
-    found = {address(link, name) for link in links} - {None}
-    return {path.lstrip("/") for path in found} & set(files)
+        links += [value for node in parsed(raw).elements for key, value in node.attrs.items()
+                  if key in REFERENCES or key == "content" or key.startswith("data-")]
+    names = {posixpath.basename(n) for n in files}  # only a string that ends in a file's name can be that file
+    links = {form for link in links for form in (link, link.rstrip(".:!?"))
+             if unquote(form.split("#")[0].split("?")[0]).rstrip().rsplit("/", 1)[-1] in names}
+    found = {address(link, name) for link in links}
+    if not name.endswith(OWN_BASE):
+        relative = [link for link in links if not link.lstrip().startswith("/") and ":" not in link]
+        found |= {address(link, posixpath.join(folder, "-")) for folder in pages for link in relative}
+    return {path.lstrip("/") for path in found - {None}} & set(files)
+
+
+def page_above(files: Files, name: str) -> str:
+    """The address of the nearest page at or above the folder of a file: the page the file belongs to."""
+    folder = posixpath.dirname(name)
+    while folder:
+        own = folder + "/index.html"
+        if own in files and redirect_target(files[own]) is None:
+            return "/" + folder + "/"
+        folder = posixpath.dirname(folder)
+    return "/"
+
+
+def may_go(name: str) -> bool:
+    """A file a takedown may remove: no page file, not 404.html and nothing the whole site shares."""
+    return name != "404.html" and route_of(name) is None and not name.startswith(SHARED)
 
 
 # --------------------------------------------------------------------------- the edits
@@ -436,8 +514,10 @@ def takedown(live: Files, removed: Iterable[str]) -> Files:
         if not ROUTE.fullmatch(route):
             raise TakedownError(f"{route!r} is not the address of a page that can be removed: the home page and "
                                 "/404.html never are; write it as /slides/python/python-pptx/")
-        if file_of(route) not in live or redirect_target(live[file_of(route)]) is not None:
+        if file_of(route) not in live:
             raise TakedownError(f"the release has no page {route}")
+        if redirect_target(live[file_of(route)]) is not None:
+            raise TakedownError(f"{route} is already taken down in this release: leave it out")
 
     def stays(route: str) -> bool:
         return route not in removed and file_of(route) in live and redirect_target(live[file_of(route)]) is None
@@ -464,26 +544,25 @@ def takedown(live: Files, removed: Iterable[str]) -> Files:
                 raise TakedownError(f"{name} leads to a removed page by itself and is not this program's redirect")
             out[name] = without_links(text, name, removed).encode("utf-8")
 
-    # files that only removed pages used
-    gone_pages = {file_of(r) for r in removed}
-    used = set().union(*(references(live, n) for n in gone_pages))
-    for route in removed:  # a folder with no page left in it goes with its page
-        if not any(stays(r) for r in filter(None, map(route_of, live)) if r.startswith(route)):
-            used |= {n for n in live if n.startswith(route.lstrip("/"))}
-    candidates = {n for n in used if n in out and n != "404.html" and route_of(n) is None}
+    # the files of the removed pages: those under their addresses and those they use, unless a page that stays uses one
+    used = set().union(*(references(live, file_of(r)) for r in removed))
+    used |= {n for n in live if page_above(live, n) in removed}
+    candidates = {n for n in used if n in out and may_go(n)}
     kept = set(out) - candidates
+    pages = sorted({posixpath.dirname(n) for n in out if n.endswith(".html") and redirect_target(out[n]) is None})
     queue = list(kept)
     while queue and candidates - kept:
         name = queue.pop()
-        found = references(out, name)
-        if name.endswith(TEXT_FILES):
-            text = out[name].decode("utf-8", errors="replace")
-            found |= {c for c in candidates - kept if c in text}
+        found = references(out, name, pages)
+        text = readable(out, name)
+        found |= {c for c in candidates - kept if c in text}
         fresh = (found & candidates) - kept
         kept |= fresh
         queue.extend(fresh)
     for name in candidates - kept:
         del out[name]
+    for name in [n for n in out if evidence_list(out, n) is not None]:
+        out[name] = without_rows(out, name, candidates - kept)
 
     # lists
     for name in sorted(out):
@@ -577,6 +656,12 @@ def differences(live: Files, release: Files) -> Tuple[List[str], Optional[str]]:
     return removed, None
 
 
+def left_public(live: Files, release: Files, removed: Iterable[str]) -> List[str]:
+    """The files of the removed pages that the release still holds, because a page that stays uses them."""
+    removed = set(removed)
+    return sorted(n for n in release if n in live and may_go(n) and page_above(live, n) in removed)
+
+
 def check(source: Path, release: Path, *, live: str) -> Dict[str, object]:
     old, old_digest = read_release(source)
     new, new_digest = read_release(release)
@@ -587,7 +672,8 @@ def check(source: Path, release: Path, *, live: str) -> Dict[str, object]:
         problem = f"--from is {old_digest}, but the live release is {live}: build the release again from the live one"
     return {"ok": problem is None, "from": old_digest, "live": live, "release": new_digest, "removed": removed,
             "removed_files": sorted(set(old) - set(new)), "new_files": sorted(set(new) - set(old)),
-            "changed_files": sorted(n for n in set(old) & set(new) if old[n] != new[n]), "problem": problem}
+            "changed_files": sorted(n for n in set(old) & set(new) if old[n] != new[n]),
+            "kept_files": left_public(old, new, removed), "problem": problem}
 
 
 def build(source: Path, removed: List[str], out: Path) -> Dict[str, object]:
@@ -601,7 +687,8 @@ def build(source: Path, removed: List[str], out: Path) -> Dict[str, object]:
     digest = pack(release, out)
     return {"from": old_digest, "release": digest, "removed": sorted(set(removed)),
             "removed_files": sorted(set(live) - set(release)),
-            "changed_files": sorted(n for n in set(live) & set(release) if live[n] != release[n])}
+            "changed_files": sorted(n for n in set(live) & set(release) if live[n] != release[n]),
+            "kept_files": left_public(live, release, removed)}
 
 
 def main(argv: Optional[List[str]] = None) -> int:

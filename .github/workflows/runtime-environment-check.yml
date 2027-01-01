@@ -63,6 +63,19 @@ jobs:
             runtime: net
             slot: linux-2
     steps:
+      # The runner prints each action's output and, before each later step, the variables it exported: folders of
+      # this machine, in a public log (D447). Masking them first makes the runner print *** in their place.
+      - name: Mask the folders of this machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="${RUNNER_TEMP:-}"
+          for folder in "${RUNNER_TOOL_CACHE:-}" "$temp" "${temp%?_temp}" "${HOME:-}" "${USERPROFILE:-}" "${PROGRAMFILES:-}"; do
+            [ -n "$folder" ] || continue
+            echo "::add-mask::$folder"
+            if [ "${folder//\\//}" != "$folder" ]; then echo "::add-mask::${folder//\\//}"; fi
+          done
+
       - name: Guard - the digest input is a SHA-256
         shell: bash
         run: |
@@ -187,6 +200,19 @@ jobs:
             runtime: net
             slot: windows-0
     steps:
+      # The runner prints each action's output and, before each later step, the variables it exported: folders of
+      # this machine, in a public log (D447). Masking them first makes the runner print *** in their place.
+      - name: Mask the folders of this machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="${RUNNER_TEMP:-}"
+          for folder in "${RUNNER_TOOL_CACHE:-}" "$temp" "${temp%?_temp}" "${HOME:-}" "${USERPROFILE:-}" "${PROGRAMFILES:-}"; do
+            [ -n "$folder" ] || continue
+            echo "::add-mask::$folder"
+            if [ "${folder//\\//}" != "$folder" ]; then echo "::add-mask::${folder//\\//}"; fi
+          done
+
       - name: Guard - the digest input is a SHA-256
         shell: bash
         run: |
@@ -311,6 +337,19 @@ jobs:
             runtime: net
             slot: macos-0
     steps:
+      # The runner prints each action's output and, before each later step, the variables it exported: folders of
+      # this machine, in a public log (D447). Masking them first makes the runner print *** in their place.
+      - name: Mask the folders of this machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp="${RUNNER_TEMP:-}"
+          for folder in "${RUNNER_TOOL_CACHE:-}" "$temp" "${temp%?_temp}" "${HOME:-}" "${USERPROFILE:-}" "${PROGRAMFILES:-}"; do
+            [ -n "$folder" ] || continue
+            echo "::add-mask::$folder"
+            if [ "${folder//\\//}" != "$folder" ]; then echo "::add-mask::${folder//\\//}"; fi
+          done
+
       - name: Guard - the digest input is a SHA-256
         shell: bash
         run: |

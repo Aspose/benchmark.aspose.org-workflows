@@ -1,25 +1,24 @@
 name: Rollback
 
-# Redeploys the `previous` digest recorded in releases/live.json for one
-# environment (qa or production). The owner approves every production rollback
-# (owner decision "Rollback asks my approval", which replaces the decision of
-# 24 December, under which a rollback was not approved again): the production job
-# declares `environment: production` and waits for him, like deploy-prod.yml.
-# The QA job declares environment qa. Each job reads the keys of its own
-# environment only.
+# Redeploys the `previous` release recorded in releases/live.json. The input `target` is `production` (the
+# default) or `qa`, the QA mode of blueprint B13: the same steps and refusals in the environment qa against the
+# QA bucket, with the records in the `qa` part of releases/live.json, and no production key, bucket or record
+# read or written. The owner approves every production rollback: the production job declares
+# `environment: production` and waits for him, like deploy-prod.yml.
 #
 # The automatic restore inside a failed deploy run is not this workflow: it is
 # a step of the deploy job the owner already approved and asks nothing more.
 on:
   workflow_dispatch:
     inputs:
-      environment:
-        description: "Which deployment to roll back"
+      target:
+        description: "production, or qa for a rehearsal against the QA site (B13)"
         required: true
         type: choice
-        options: ["qa", "production"]
+        default: production
+        options: ["production", "qa"]
       digest:
-        description: "The digest currently believed to be live for that environment (safety check: must match releases/live.json, or this run refuses to proceed)"
+        description: "The digest currently believed to be live for that target (safety check: must match releases/live.json, or this run refuses to proceed)"
         required: true
         type: string
       reason:
@@ -39,180 +38,13 @@ env:
   # The dispatch input reaches the shell only through the environment, after the guard step.
   DIGEST_INPUT: ${{ inputs.digest }}
   PRIVATE_REPO: "Aspose/benchmark.aspose.org"
-  PROD_BASE_URL: "https://benchmark.aspose.org"
 
 jobs:
-  rollback-qa:
-    if: inputs.environment == 'qa'
-    # QA only: this job reads the QA keys and storage values, never production's.
-    environment: qa
-    # The storage answers only inside the VPN, so this job runs on the one-job
-    # runner on the owner's PC (owner decision of 2026-12-24). Start it with
-    # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
-    runs-on: [self-hosted, ceph-deploy]
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Guard - the digest input is a SHA-256
-        shell: bash
-        env:
-          STORAGE_ENDPOINT: ${{ secrets.CEPH_QA_ENDPOINT_URL }}
-          STORAGE_BUCKET: ${{ secrets.CEPH_QA_BUCKET }}
-        run: |
-          # Masked before any step uses them; the host alone too, as an error text may name it.
-          host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
-          for value in "${STORAGE_ENDPOINT:-}" "${host%%/*}" "${STORAGE_BUCKET:-}"; do
-            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
-          done
-          [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
-          if [ -z "${STORAGE_ENDPOINT:-}" ] || [ -z "${STORAGE_BUCKET:-}" ]; then
-            echo "::error::the storage endpoint or bucket secret is empty in this environment"; exit 1
-          fi
-
-      # This repository's logs are public and this job runs on the owner's PC. Before any step can print one, its
-      # folders are masked in every spelling. The runner takes the mask lines out of the log, so no value shows.
-      - name: Keep the runner's local folders out of the log
-        shell: bash
-        run: |
-          for folder in "${USERPROFILE:-}" "${HOME:-}" "${RUNNER_TEMP:-}" "${RUNNER_TOOL_CACHE:-}" \
-            "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" "${RUNNER_WORKSPACE%[\\/]*}"; do
-            [ "${#folder}" -gt 3 ] || continue
-            forward="${folder//\\//}"
-            printf '::add-mask::%s\n' "$folder" "$forward" "${folder//\\/\\\\}" "${forward//\//\\}"
-            if [[ "$forward" =~ ^([A-Za-z]):(/.*)$ ]]; then
-              drive="${BASH_REMATCH[1]}"
-              printf '::add-mask::/%s%s\n' "${drive,,}" "${BASH_REMATCH[2]}"
-            fi
-          done
-
-      - name: Checkout (this repository only, to read/write releases/live.json)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 1
-          # No token stays in the folder, and the account's own git settings are neither read nor named.
-          persist-credentials: false
-          set-safe-directory: false
-
-      - name: Guard - required secret present
-        run: |
-          set -euo pipefail
-          if [ -z "${{ secrets.BENCHMARK_REPO_TOKEN }}" ]; then
-            echo "::error::secrets.BENCHMARK_REPO_TOKEN is not set. See deploy-qa.yml's header comment for the concrete design."
-            exit 1
-          fi
-
-      # Before anything is uploaded: without the key and the address the CDN would keep serving old pages.
-      # Only whether each is there reaches this step, so neither value is in its log.
-      - name: Guard - the CDN purge can run
-        env:
-          CDN_KEY_SET: ${{ secrets.BUNNY_CDN_KEY != '' }}
-          CDN_ADDRESS_SET: ${{ secrets.BUNNY_PURGE_API_URL != '' }}
-        run: |
-          set -euo pipefail
-          if [ "$CDN_KEY_SET" != "true" ] || [ "$CDN_ADDRESS_SET" != "true" ]; then
-            echo "::error::the CDN cannot be purged: set the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL. Nothing was uploaded."
-            exit 1
-          fi
-
-      - name: Guard - confirm the live digest and find the previous one
-        run: |
-          set -euo pipefail
-          if [ ! -f releases/live.json ]; then
-            echo "::error::releases/live.json does not exist yet -- nothing has ever been deployed, so there is nothing to roll back."
-            exit 1
-          fi
-          ENV="${{ inputs.environment }}"
-          LIVE="$(jq -r --arg e "$ENV" '.[$e].digest // empty' releases/live.json)"
-          PREVIOUS="$(jq -r --arg e "$ENV" '.[$e].previous // empty' releases/live.json)"
-          if [ "$LIVE" != "${DIGEST_INPUT}" ]; then
-            echo "::error::input digest ${DIGEST_INPUT} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
-            exit 1
-          fi
-          if [ -z "$PREVIOUS" ]; then
-            echo "::error::no previous digest is recorded for $ENV; there is nothing to roll back to."
-            exit 1
-          fi
-          echo "PREVIOUS_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
-          echo "TARGET_ENV=$ENV" >> "$GITHUB_ENV"
-
-      - name: Fetch and verify the previous release
-        env:
-          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/site"
-          RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${PREVIOUS_DIGEST}")"
-          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${PREVIOUS_DIGEST}"'.tar.zst") | .url')"
-          if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" = "null" ]; then
-            echo "::error::no release found for the previous digest $PREVIOUS_DIGEST -- cannot roll back"
-            exit 1
-          fi
-          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
-            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
-          ACTUAL="$(sha256sum < "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
-          if [ "$ACTUAL" != "$PREVIOUS_DIGEST" ]; then
-            echo "::error::digest mismatch on rollback target: expected=$PREVIOUS_DIGEST actual=$ACTUAL"
-            exit 1
-          fi
-          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/release/site.tar.zst" -C "$RUNNER_TEMP/site"
-          if [ "$TARGET_ENV" = "qa" ]; then
-            printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/site/robots.txt"
-          fi
-          echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
-
-      - name: Sync the previous release back to the target bucket (no file-content logging)
-        env:
-          STORAGE_ENDPOINT: ${{ secrets.CEPH_QA_ENDPOINT_URL }}
-          STORAGE_BUCKET: ${{ secrets.CEPH_QA_BUCKET }}
-        run: |
-          set -euo pipefail
-          export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_QA_ACCESS_KEY_ID }}"
-          export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}"
-          if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
-            echo "::error::secrets.CEPH_QA_ENDPOINT_URL / secrets.CEPH_QA_BUCKET are not set."
-            exit 1
-          fi
-          echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
-          . scripts/s3_upload.sh
-          upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
-
-      - name: Record the rollback in releases/live.json (swap digest/previous)
-        env:
-          PUSH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          CURRENT="$(cat releases/live.json)"
-          echo "$CURRENT" | jq \
-            --arg e "$TARGET_ENV" \
-            --arg digest "$PREVIOUS_DIGEST" \
-            --arg previous "${DIGEST_INPUT}" \
-            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
-            > releases/live.json
-          git config user.name "benchmark-deploy-bot"
-          git config user.email "noreply@users.noreply.github.com"
-          git add releases/live.json
-          git commit -m "rollback: $TARGET_ENV -> $PREVIOUS_DIGEST"
-          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN:-}" | base64 -w0)"
-          echo "::add-mask::$auth"
-          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin HEAD:main
-
-      - name: Purge the CDN cache of the QA site
-        if: (success() || failure() || cancelled()) && env.SYNC_STARTED == '1'
-        env:
-          BUNNY_CDN_KEY: ${{ secrets.BUNNY_CDN_KEY }}
-          BUNNY_PURGE_API_URL: ${{ secrets.BUNNY_PURGE_API_URL }}
-        run: bash scripts/cdn_purge.sh
-
+  # The QA mode (B13). The job below this one is this job with `production` changed to `qa` in its condition,
+  # environment, TARGET, address and storage secret names, and nothing else: tests/site/test_deploy_qa_mode.py
+  # fails when the two differ. Change both together.
   rollback-production:
-    if: inputs.environment == 'production'
-    # Production: the run waits for the owner's approval; this job reads the production keys only.
+    if: inputs.target == 'production'
     environment: production
     # The storage answers only inside the VPN, so this job runs on the one-job
     # runner on the owner's PC (owner decision of 2026-12-24). Start it with
@@ -222,6 +54,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      TARGET: production
+      BASE_URL: "https://benchmark.aspose.org"
     steps:
       - name: Guard - the digest input is a SHA-256
         shell: bash
@@ -279,6 +114,19 @@ jobs:
             exit 1
           fi
 
+      # Before anything is uploaded: without the key and the address the CDN would keep serving old pages.
+      # Only whether each is there reaches this step, so neither value is in its log.
+      - name: Guard - the CDN purge can run
+        env:
+          CDN_KEY_SET: ${{ secrets.BUNNY_CDN_KEY != '' }}
+          CDN_ADDRESS_SET: ${{ secrets.BUNNY_PURGE_API_URL != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$CDN_KEY_SET" != "true" ] || [ "$CDN_ADDRESS_SET" != "true" ]; then
+            echo "::error::the CDN cannot be purged: set the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL. Nothing was uploaded."
+            exit 1
+          fi
+
       - name: Guard - confirm the live digest and find the previous one
         run: |
           set -euo pipefail
@@ -286,24 +134,21 @@ jobs:
             echo "::error::releases/live.json does not exist yet -- nothing has ever been deployed, so there is nothing to roll back."
             exit 1
           fi
-          ENV="${{ inputs.environment }}"
-          LIVE="$(jq -r --arg e "$ENV" '.[$e].digest // empty' releases/live.json)"
-          PREVIOUS="$(jq -r --arg e "$ENV" '.[$e].previous // empty' releases/live.json)"
+          LIVE="$(jq -r --arg e "$TARGET" '.[$e].digest // empty' releases/live.json)"
+          PREVIOUS="$(jq -r --arg e "$TARGET" '.[$e].previous // empty' releases/live.json)"
           if [ "$LIVE" != "${DIGEST_INPUT}" ]; then
-            echo "::error::input digest ${DIGEST_INPUT} does not match the digest releases/live.json records as currently live for $ENV ('$LIVE'). Refusing to proceed -- re-check before retrying."
+            echo "::error::input digest ${DIGEST_INPUT} does not match the digest releases/live.json records as currently live for $TARGET ('$LIVE'). Refusing to proceed -- re-check before retrying."
             exit 1
           fi
           if [ -z "$PREVIOUS" ]; then
-            echo "::error::no previous digest is recorded for $ENV; there is nothing to roll back to."
+            echo "::error::no previous digest is recorded for $TARGET; there is nothing to roll back to."
             exit 1
           fi
-          if [ "$ENV" = "production" ] && \
-             jq -e --arg d "$PREVIOUS" '.production.taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
+          if jq -e --arg e "$TARGET" --arg d "$PREVIOUS" '.[$e].taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
             echo "::error::the previous release $PREVIOUS is in taken_off: withdraw the page with a takedown-only release instead (B28)."
             exit 1
           fi
           echo "PREVIOUS_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
-          echo "TARGET_ENV=$ENV" >> "$GITHUB_ENV"
 
       - name: Fetch and verify the previous release
         env:
@@ -327,7 +172,7 @@ jobs:
             exit 1
           fi
           tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/release/site.tar.zst" -C "$RUNNER_TEMP/site"
-          if [ "$TARGET_ENV" = "qa" ]; then
+          if [ "$TARGET" = "qa" ]; then
             printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/site/robots.txt"
           fi
           echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
@@ -352,9 +197,9 @@ jobs:
           . scripts/live_main.sh
           read_live
           cp releases/live.json "$RUNNER_TEMP/live-before.json"
-          if [ "$(jq -r '.production.digest // empty' releases/live.json)" != "$DIGEST_INPUT" ] || \
-             [ "$(jq -r '.production.previous // empty' releases/live.json)" != "$PREVIOUS_DIGEST" ] || \
-             jq -e --arg d "$PREVIOUS_DIGEST" '.production.taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
+          if [ "$(jq -r --arg e "$TARGET" '.[$e].digest // empty' releases/live.json)" != "$DIGEST_INPUT" ] || \
+             [ "$(jq -r --arg e "$TARGET" '.[$e].previous // empty' releases/live.json)" != "$PREVIOUS_DIGEST" ] || \
+             jq -e --arg e "$TARGET" --arg d "$PREVIOUS_DIGEST" '.[$e].taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
             echo "::error::releases/live.json changed while this run waited. Nothing was uploaded."
             exit 1
           fi
@@ -376,17 +221,27 @@ jobs:
           export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_PROD_ACCESS_KEY_ID }}"
           export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_PROD_SECRET_ACCESS_KEY }}"
           if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
-            echo "::error::secrets.CEPH_ENDPOINT_URL / secrets.CEPH_PROD_BUCKET are not set."
+            echo "::error::the storage endpoint or bucket secret is empty in this environment."
             exit 1
           fi
+          # From here on the bucket may differ from releases/live.json.
+          echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
           . scripts/s3_upload.sh
           upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
+
+      # Right after the upload, a failed one included, and before the smoke test (D262).
+      - name: Purge the CDN cache of the site
+        if: (success() || failure() || cancelled()) && env.SYNC_STARTED == '1'
+        env:
+          BUNNY_CDN_KEY: ${{ secrets.BUNNY_CDN_KEY }}
+          BUNNY_PURGE_API_URL: ${{ secrets.BUNNY_PURGE_API_URL }}
+        run: bash scripts/cdn_purge.sh "$TARGET"
 
       - name: Smoke test (home page + 3 pages)
         id: smoke
         run: |
           set -euo pipefail
-          python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${PROD_BASE_URL}"
+          python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${BASE_URL}"
 
       # Runs after a failed smoke test too: the bucket holds the previous release, and live.json must say so. The
       # replaced release then waits in `to_take_off` for the next passed smoke test.
@@ -400,10 +255,10 @@ jobs:
           set -euo pipefail
           . scripts/live_main.sh
           read_live
-          SINCE="$(jq -r '.production.deployed_at // empty' releases/live.json)"
+          SINCE="$(jq -r --arg e "$TARGET" '.[$e].deployed_at // empty' releases/live.json)"
           CURRENT="$(cat releases/live.json)"
           echo "$CURRENT" | jq \
-            --arg e "$TARGET_ENV" \
+            --arg e "$TARGET" \
             --arg digest "$PREVIOUS_DIGEST" \
             --arg previous "${DIGEST_INPUT}" \
             --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -415,12 +270,250 @@ jobs:
           if [ "$REASON" = "wrong-claim" ]; then checks+=(--wrong-claim); fi
           if [ "$SMOKE" = "success" ]; then checks+=(--smoke-passed); fi
           python3 scripts/live_releases.py record --live releases/live.json --before "$RUNNER_TEMP/live-before.json" \
-            --replaced "$DIGEST_INPUT" --replaced-since "$SINCE" --old "$RUNNER_TEMP/replaced" \
+            --env "$TARGET" --replaced "$DIGEST_INPUT" --replaced-since "$SINCE" --old "$RUNNER_TEMP/replaced" \
             --new "$SITE_DIR" --corrections "$RUNNER_TEMP/corrections" "${checks[@]}"
           git config user.name "benchmark-deploy-bot"
           git config user.email "noreply@users.noreply.github.com"
           git add releases/live.json
-          git commit -m "rollback: $TARGET_ENV -> $PREVIOUS_DIGEST"
+          git commit -m "rollback: $TARGET -> $PREVIOUS_DIGEST"
+          auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN:-}" | base64 -w0)"
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git push origin HEAD:main
+
+  rollback-qa:
+    if: inputs.target == 'qa'
+    environment: qa
+    # The storage answers only inside the VPN, so this job runs on the one-job
+    # runner on the owner's PC (owner decision of 2026-12-24). Start it with
+    # C:\actions-runner-bench\run-one-deploy.ps1 after the run is approved.
+    runs-on: [self-hosted, ceph-deploy]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: qa
+      BASE_URL: "https://benchmark-qa.aspose.org"
+    steps:
+      - name: Guard - the digest input is a SHA-256
+        shell: bash
+        env:
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_QA_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ secrets.CEPH_QA_BUCKET }}
+        run: |
+          # Masked before any step uses them; the host alone too, as an error text may name it.
+          host="${STORAGE_ENDPOINT:-}"; host="${host#*://}"
+          for value in "${STORAGE_ENDPOINT:-}" "${host%%/*}" "${STORAGE_BUCKET:-}"; do
+            if [ -n "$value" ]; then echo "::add-mask::$value"; fi
+          done
+          [[ "$DIGEST_INPUT" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the digest input is not 64 lowercase hex characters"; exit 1; }
+          if [ -z "${STORAGE_ENDPOINT:-}" ] || [ -z "${STORAGE_BUCKET:-}" ]; then
+            echo "::error::the storage endpoint or bucket secret is empty in this environment"; exit 1
+          fi
+
+      # This repository's logs are public and this job runs on the owner's PC. Before any step can print one, its
+      # folders are masked in every spelling. The runner takes the mask lines out of the log, so no value shows.
+      - name: Keep the runner's local folders out of the log
+        shell: bash
+        run: |
+          for folder in "${USERPROFILE:-}" "${HOME:-}" "${RUNNER_TEMP:-}" "${RUNNER_TOOL_CACHE:-}" \
+            "${GITHUB_WORKSPACE:-}" "${RUNNER_WORKSPACE:-}" "${RUNNER_WORKSPACE%[\\/]*}"; do
+            [ "${#folder}" -gt 3 ] || continue
+            forward="${folder//\\//}"
+            printf '::add-mask::%s\n' "$folder" "$forward" "${folder//\\/\\\\}" "${forward//\//\\}"
+            if [[ "$forward" =~ ^([A-Za-z]):(/.*)$ ]]; then
+              drive="${BASH_REMATCH[1]}"
+              printf '::add-mask::/%s%s\n' "${drive,,}" "${BASH_REMATCH[2]}"
+            fi
+          done
+
+      - name: Checkout (this repository only, to read/write releases/live.json)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          # No token stays in the folder, and the account's own git settings are neither read nor named.
+          persist-credentials: false
+          set-safe-directory: false
+
+      - name: Read releases/live.json as it is now (B28)
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+
+      - name: Guard - required secret present
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.BENCHMARK_REPO_TOKEN }}" ]; then
+            echo "::error::secrets.BENCHMARK_REPO_TOKEN is not set. See deploy-qa.yml's header comment for the concrete design."
+            exit 1
+          fi
+
+      # Before anything is uploaded: without the key and the address the CDN would keep serving old pages.
+      # Only whether each is there reaches this step, so neither value is in its log.
+      - name: Guard - the CDN purge can run
+        env:
+          CDN_KEY_SET: ${{ secrets.BUNNY_CDN_KEY != '' }}
+          CDN_ADDRESS_SET: ${{ secrets.BUNNY_PURGE_API_URL != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$CDN_KEY_SET" != "true" ] || [ "$CDN_ADDRESS_SET" != "true" ]; then
+            echo "::error::the CDN cannot be purged: set the secrets BUNNY_CDN_KEY and BUNNY_PURGE_API_URL. Nothing was uploaded."
+            exit 1
+          fi
+
+      - name: Guard - confirm the live digest and find the previous one
+        run: |
+          set -euo pipefail
+          if [ ! -f releases/live.json ]; then
+            echo "::error::releases/live.json does not exist yet -- nothing has ever been deployed, so there is nothing to roll back."
+            exit 1
+          fi
+          LIVE="$(jq -r --arg e "$TARGET" '.[$e].digest // empty' releases/live.json)"
+          PREVIOUS="$(jq -r --arg e "$TARGET" '.[$e].previous // empty' releases/live.json)"
+          if [ "$LIVE" != "${DIGEST_INPUT}" ]; then
+            echo "::error::input digest ${DIGEST_INPUT} does not match the digest releases/live.json records as currently live for $TARGET ('$LIVE'). Refusing to proceed -- re-check before retrying."
+            exit 1
+          fi
+          if [ -z "$PREVIOUS" ]; then
+            echo "::error::no previous digest is recorded for $TARGET; there is nothing to roll back to."
+            exit 1
+          fi
+          if jq -e --arg e "$TARGET" --arg d "$PREVIOUS" '.[$e].taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
+            echo "::error::the previous release $PREVIOUS is in taken_off: withdraw the page with a takedown-only release instead (B28)."
+            exit 1
+          fi
+          echo "PREVIOUS_DIGEST=$PREVIOUS" >> "$GITHUB_ENV"
+
+      - name: Fetch and verify the previous release
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/site"
+          RELEASE_JSON="$(curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${PRIVATE_REPO}/releases/tags/release-${PREVIOUS_DIGEST}")"
+          TARBALL_URL="$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name=="site-'"${PREVIOUS_DIGEST}"'.tar.zst") | .url')"
+          if [ -z "$TARBALL_URL" ] || [ "$TARBALL_URL" = "null" ]; then
+            echo "::error::no release found for the previous digest $PREVIOUS_DIGEST -- cannot roll back"
+            exit 1
+          fi
+          curl -sL --fail -H "Authorization: Bearer ${BENCHMARK_REPO_TOKEN}" \
+            -H "Accept: application/octet-stream" "$TARBALL_URL" -o "$RUNNER_TEMP/release/site.tar.zst"
+          ACTUAL="$(sha256sum < "$RUNNER_TEMP/release/site.tar.zst" | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$PREVIOUS_DIGEST" ]; then
+            echo "::error::digest mismatch on rollback target: expected=$PREVIOUS_DIGEST actual=$ACTUAL"
+            exit 1
+          fi
+          tar --use-compress-program=unzstd -xf "$RUNNER_TEMP/release/site.tar.zst" -C "$RUNNER_TEMP/site"
+          if [ "$TARGET" = "qa" ]; then
+            printf 'User-agent: *\nDisallow: /\n' > "$RUNNER_TEMP/site/robots.txt"
+          fi
+          echo "SITE_DIR=$RUNNER_TEMP/site" >> "$GITHUB_ENV"
+
+      # A QA-only build (B14) may show pages the live site must not (owner, 2026-12-27).
+      - name: Guard - a QA-only build never goes to production
+        run: |
+          set -euo pipefail
+          if [ -e "$SITE_DIR/qa-only.txt" ]; then
+            echo "::error::this release holds qa-only.txt, the mark of a QA-only build -- refusing to put it on production."
+            exit 1
+          fi
+
+      - name: Check again at the moment of the sync (B28)
+        env:
+          BENCHMARK_REPO_TOKEN: ${{ secrets.BENCHMARK_REPO_TOKEN }}
+          PUSH_TOKEN: ${{ github.token }}
+          REASON: ${{ inputs.reason }}
+          CORRECTION: ${{ inputs.correction }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          cp releases/live.json "$RUNNER_TEMP/live-before.json"
+          if [ "$(jq -r --arg e "$TARGET" '.[$e].digest // empty' releases/live.json)" != "$DIGEST_INPUT" ] || \
+             [ "$(jq -r --arg e "$TARGET" '.[$e].previous // empty' releases/live.json)" != "$PREVIOUS_DIGEST" ] || \
+             jq -e --arg e "$TARGET" --arg d "$PREVIOUS_DIGEST" '.[$e].taken_off // [] | any(.digest == $d)' releases/live.json >/dev/null; then
+            echo "::error::releases/live.json changed while this run waited. Nothing was uploaded."
+            exit 1
+          fi
+          fetch_release_site "$DIGEST_INPUT" "$RUNNER_TEMP/replaced"
+          fetch_corrections "$RUNNER_TEMP/corrections"
+          # For a wrong claim the put-back release must differ where the correction record says the claim is (B28).
+          if [ "$REASON" = "wrong-claim" ]; then
+            python3 scripts/live_releases.py claim --corrections "$RUNNER_TEMP/corrections" \
+              --records "${CORRECTION:-}" --old "$RUNNER_TEMP/replaced" --new "$SITE_DIR"
+          fi
+
+      - name: Sync the previous release back to the target bucket (no file-content logging)
+        id: sync
+        env:
+          STORAGE_ENDPOINT: ${{ secrets.CEPH_QA_ENDPOINT_URL }}
+          STORAGE_BUCKET: ${{ secrets.CEPH_QA_BUCKET }}
+        run: |
+          set -euo pipefail
+          export AWS_ACCESS_KEY_ID="${{ secrets.CEPH_QA_ACCESS_KEY_ID }}"
+          export AWS_SECRET_ACCESS_KEY="${{ secrets.CEPH_QA_SECRET_ACCESS_KEY }}"
+          if [ -z "$STORAGE_ENDPOINT" ] || [ -z "$STORAGE_BUCKET" ]; then
+            echo "::error::the storage endpoint or bucket secret is empty in this environment."
+            exit 1
+          fi
+          # From here on the bucket may differ from releases/live.json.
+          echo "SYNC_STARTED=1" >> "$GITHUB_ENV"
+          . scripts/s3_upload.sh
+          upload_release "$SITE_DIR" "$STORAGE_BUCKET" "$STORAGE_ENDPOINT"
+
+      # Right after the upload, a failed one included, and before the smoke test (D262).
+      - name: Purge the CDN cache of the site
+        if: (success() || failure() || cancelled()) && env.SYNC_STARTED == '1'
+        env:
+          BUNNY_CDN_KEY: ${{ secrets.BUNNY_CDN_KEY }}
+          BUNNY_PURGE_API_URL: ${{ secrets.BUNNY_PURGE_API_URL }}
+        run: bash scripts/cdn_purge.sh "$TARGET"
+
+      - name: Smoke test (home page + 3 pages)
+        id: smoke
+        run: |
+          set -euo pipefail
+          python3 scripts/deploy_state.py smoke --site "$SITE_DIR" --base-url "${BASE_URL}"
+
+      # Runs after a failed smoke test too: the bucket holds the previous release, and live.json must say so. The
+      # replaced release then waits in `to_take_off` for the next passed smoke test.
+      - name: Record the rollback in releases/live.json (swap digest/previous)
+        if: (success() || failure()) && steps.sync.outcome == 'success'
+        env:
+          PUSH_TOKEN: ${{ github.token }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          . scripts/live_main.sh
+          read_live
+          SINCE="$(jq -r --arg e "$TARGET" '.[$e].deployed_at // empty' releases/live.json)"
+          CURRENT="$(cat releases/live.json)"
+          echo "$CURRENT" | jq \
+            --arg e "$TARGET" \
+            --arg digest "$PREVIOUS_DIGEST" \
+            --arg previous "${DIGEST_INPUT}" \
+            --arg deployed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg run_url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            'del(.[$e].failed) | .[$e].digest = $digest | .[$e].previous = $previous | .[$e].deployed_at = $deployed_at | .[$e].run_url = $run_url' \
+            > releases/live.json
+          # taken_off and removed (B28). taken_off only after a passed smoke test.
+          checks=()
+          if [ "$REASON" = "wrong-claim" ]; then checks+=(--wrong-claim); fi
+          if [ "$SMOKE" = "success" ]; then checks+=(--smoke-passed); fi
+          python3 scripts/live_releases.py record --live releases/live.json --before "$RUNNER_TEMP/live-before.json" \
+            --env "$TARGET" --replaced "$DIGEST_INPUT" --replaced-since "$SINCE" --old "$RUNNER_TEMP/replaced" \
+            --new "$SITE_DIR" --corrections "$RUNNER_TEMP/corrections" "${checks[@]}"
+          git config user.name "benchmark-deploy-bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git add releases/live.json
+          git commit -m "rollback: $TARGET -> $PREVIOUS_DIGEST"
           auth="$(printf 'x-access-token:%s' "${PUSH_TOKEN:-}" | base64 -w0)"
           echo "::add-mask::$auth"
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \

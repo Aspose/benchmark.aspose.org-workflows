@@ -54,10 +54,11 @@ def findings(folder: Path, notes: str) -> List[str]:
     return found
 
 
-def production_of(live: Path) -> dict:
-    """The production part of releases/live.json, or nothing when it can't be read."""
+def production_of(live: Path, env: str = "production") -> dict:
+    """The production part of releases/live.json (in the QA mode of B13 the qa part), or nothing when it can't be
+    read."""
     try:
-        part = json.loads(live.read_text(encoding="utf-8")).get("production")
+        part = json.loads(live.read_text(encoding="utf-8")).get(env)
     except (OSError, ValueError, AttributeError):
         return {}
     return part if isinstance(part, dict) else {}
@@ -94,12 +95,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--notes", required=True)
     ap.add_argument("--live", help="releases/live.json")
     ap.add_argument("--digest", help="the release to deploy")
+    ap.add_argument("--env", default="production", choices=["production", "qa"], help="the part of live.json to read")
     ap.add_argument("--release", help="its tarball")
     ap.add_argument("--from", dest="source", help="the tarball of the release live.json names as live")
     ap.add_argument("--base-out", help="gets the digest a takedown-only release was made from")
     args = ap.parse_args(argv)
     if args.live and args.digest:
-        production = production_of(Path(args.live))
+        production = production_of(Path(args.live), args.env)
         if put_back(production, args.digest):
             print("no report is asked for: this is the previous release put back (B28)")
             return 0

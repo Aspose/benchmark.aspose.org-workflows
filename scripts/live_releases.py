@@ -5,6 +5,13 @@
     live_releases.py record --live live.json --before FILE [--smoke-passed] [--takedown-from D]
                             [--replaced D --replaced-since TIME --old DIR --new DIR --corrections DIR] [--wrong-claim]
     live_releases.py claim --corrections DIR --records "ID ID" --old DIR --new DIR
+    live_releases.py on-qa --live live.json --digest D [--env qa]
+    live_releases.py staged --live live.json --before FILE --digest D
+
+`check` and `record` take --env qa for the QA mode of B13: they then read and write the `qa` part of live.json.
+`on-qa` refuses a release production may not take (not the one live on QA, or recorded as failed there); in the QA
+mode any release `staged` lists is taken too. `staged` runs after deploy-qa.yml recorded a success: it keeps the
+lists of the `qa` part and adds the digest to `staged`.
 
 `check` runs at the moment of the sync, on live.json as it is then. It refuses a release in `taken_off`, one
 published before the newest `taken_off_at` (not the release that is live, which may be deployed again to repair a
@@ -93,11 +100,34 @@ def open_since(folder: str, since: str) -> bool:
     return False
 
 
+def not_on_qa(data: dict, digest: str, env: str = "production") -> List[str]:
+    qa = data.get("qa") or {}
+    if (qa.get("failed") or {}).get("digest") == digest:
+        return [f"digest {digest} is recorded as a failed QA deploy"]
+    if qa.get("digest") == digest or (env == "qa" and digest in (qa.get("staged") or [])):
+        return []
+    return [f"digest {digest} is not the digest currently live on QA (QA is at '{qa.get('digest') or ''}'): "
+            "an un-staged digest is not deployed"]
+
+
+KEPT = ("taken_off", "to_take_off", "removed", "takedown_from", "staged")
+
+
+def staged(data: dict, before: dict, digest: str) -> None:
+    now, earlier = data.setdefault("qa", {}), before.get("qa") or {}
+    for key in KEPT:
+        if earlier.get(key):
+            now[key] = earlier[key]
+    now["staged"] = list(dict.fromkeys((earlier.get("staged") or []) + [digest]))
+
+
 def record(data: dict, before: dict, replaced: Optional[str], since: str, old: Set[str], new: Set[str],
-           corrections: str, wrong_claim: bool, smoke_passed: bool, takedown_from: str) -> None:
+           corrections: str, wrong_claim: bool, smoke_passed: bool, takedown_from: str, env: str = "production") -> None:
     """`replaced` is None when nothing was replaced (a repair, or the first deploy)."""
-    now = data.setdefault("production", {})
-    earlier = before.get("production") or {}
+    now = data.setdefault(env, {})
+    earlier = before.get(env) or {}
+    if earlier.get("staged"):
+        now["staged"] = earlier["staged"]
     live = now.get("digest")
     taken_off = list(earlier.get("taken_off") or [])
     waiting = list(earlier.get("to_take_off") or [])
@@ -158,6 +188,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     for name in ("--live", "--digest", "--published", "--site"):
         check.add_argument(name, required=True)
     check.add_argument("--restores", default="")
+    check.add_argument("--env", default="production", choices=["production", "qa"])
     write = commands.add_parser("record")
     for name in ("--live", "--before"):
         write.add_argument(name, required=True)
@@ -167,6 +198,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     write.add_argument("--takedown-from", default="")
     write.add_argument("--wrong-claim", action="store_true")
     write.add_argument("--smoke-passed", action="store_true")
+    write.add_argument("--env", default="production", choices=["production", "qa"])
+    on_qa = commands.add_parser("on-qa")
+    for name in ("--live", "--digest"):
+        on_qa.add_argument(name, required=True)
+    on_qa.add_argument("--env", default="production", choices=["production", "qa"])
+    keep = commands.add_parser("staged")
+    for name in ("--live", "--before", "--digest"):
+        keep.add_argument(name, required=True)
     named = commands.add_parser("claim")
     for name in ("--corrections", "--records", "--old", "--new"):
         named.add_argument(name, required=True)
@@ -174,8 +213,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.command == "check":
             restores = sys.stdin.read() if args.restores == "-" else args.restores
-            found = refusals(load(args.live).get("production") or {}, args.digest, args.published,
+            found = refusals(load(args.live).get(args.env) or {}, args.digest, args.published,
                              pages(args.site), set(restores.split()))
+        elif args.command == "on-qa":
+            found = not_on_qa(load(args.live), args.digest, args.env)
+        elif args.command == "staged":
+            data = load(args.live)
+            staged(data, load(args.before), args.digest)
+            Path(args.live).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+            found = []
         elif args.command == "claim":
             found = unchanged(args.corrections, args.records.split(), args.old, args.new)
         else:
@@ -185,7 +231,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             data = load(args.live)
             record(data, load(args.before), replaced, args.replaced_since,
                    pages(args.old) if replaced else set(), pages(args.new) if replaced else set(),
-                   args.corrections, args.wrong_claim, args.smoke_passed, args.takedown_from)
+                   args.corrections, args.wrong_claim, args.smoke_passed, args.takedown_from, args.env)
             Path(args.live).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
             found = []
         for line in found:

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Purge the QA site from the CDN, for deploy-qa.yml and the QA rollback. Production is never purged here.
+# Purge one site from the CDN after an upload (D262): `bash scripts/cdn_purge.sh [qa|production]`, qa when
+# nothing is given. Any other word is refused.
 # BUNNY_CDN_KEY and BUNNY_PURGE_API_URL, both secrets, come from the environment. The address holds no query,
 # or exactly ?async=true.
 # Neither is written in this repository. The runner masks a secret everywhere, its env listing included; the
@@ -8,7 +9,11 @@
 # tests are there.
 set -euo pipefail
 
-target="https://benchmark-qa.aspose.org/*"
+case "${1:-qa}" in
+  qa) target="https://benchmark-qa.aspose.org/*" ;;
+  production) target="https://benchmark.aspose.org/*" ;;
+  *) echo "::error::CDN not purged: the site to purge is qa or production."; exit 1 ;;
+esac
 key="${BUNNY_CDN_KEY:-}"
 api="${BUNNY_PURGE_API_URL:-}"
 
