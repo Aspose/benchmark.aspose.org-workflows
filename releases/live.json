@@ -1,26 +1,9 @@
 {
   "qa": {
-    "digest": "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0",
-    "previous": "cc09138bb9ecc70881ec7f8210e60833955ee19f1bfd9b2f14c63e27ed482921",
-    "deployed_at": "2027-01-02T11:12:35Z",
-    "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/53288635326",
-    "taken_off": [
-      {
-        "digest": "f3f8dd13c292c32f81f709c44f9f5c1f4a831b4c3cb7acbabf2282154b9758b2",
-        "taken_off_at": "2027-01-01T08:04:31Z"
-      },
-      {
-        "digest": "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a",
-        "taken_off_at": "2027-01-01T10:43:06Z"
-      }
-    ],
-    "removed": [
-      "/ocr/net/"
-    ],
-    "takedown_from": {
-      "1f2ffafe4222c094971631c631f9073be942d6b59c77321996abe216ed226557": "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a",
-      "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0": "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a"
-    },
+    "digest": "cc09138bb9ecc70881ec7f8210e60833955ee19f1bfd9b2f14c63e27ed482921",
+    "previous": "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0",
+    "deployed_at": "2027-01-02T11:22:33Z",
+    "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/53289604417",
     "staged": [
       "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a",
       "f3f8dd13c292c32f81f709c44f9f5c1f4a831b4c3cb7acbabf2282154b9758b2",
@@ -31,7 +14,29 @@
       "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0",
       "0b575ebfeed24855a0c98a9431b07810c361710ae2571ab8a05e6f9787bbbb09",
       "cc09138bb9ecc70881ec7f8210e60833955ee19f1bfd9b2f14c63e27ed482921"
-    ]
+    ],
+    "taken_off": [
+      {
+        "digest": "f3f8dd13c292c32f81f709c44f9f5c1f4a831b4c3cb7acbabf2282154b9758b2",
+        "taken_off_at": "2027-01-01T08:04:31Z"
+      },
+      {
+        "digest": "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a",
+        "taken_off_at": "2027-01-01T10:43:06Z"
+      },
+      {
+        "digest": "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0",
+        "taken_off_at": "2027-01-02T11:22:33Z"
+      }
+    ],
+    "removed": [
+      "/barcode/python/",
+      "/ocr/net/"
+    ],
+    "takedown_from": {
+      "1f2ffafe4222c094971631c631f9073be942d6b59c77321996abe216ed226557": "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a",
+      "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0": "e5e81e07215eb52b464d687f182f14db251d5ef36671443d8d494293965e800a"
+    }
   },
   "production": {
     "digest": null,
