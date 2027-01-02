@@ -1,9 +1,9 @@
 {
   "qa": {
-    "digest": "60488786358765cc83b103f02e6448391d7a42bf245ff9c534df9943e39ba383",
-    "previous": "1426637a9cc1500ed4430b4175df93eaf8194fb6dd8e72076b70217240338824",
-    "deployed_at": "2027-01-02T01:04:11Z",
-    "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/53226224886",
+    "digest": "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0",
+    "previous": "60488786358765cc83b103f02e6448391d7a42bf245ff9c534df9943e39ba383",
+    "deployed_at": "2027-01-02T08:45:21Z",
+    "run_url": "https://github.com/Aspose/benchmark.aspose.org-workflows/actions/runs/53273486960",
     "taken_off": [
       {
         "digest": "f3f8dd13c292c32f81f709c44f9f5c1f4a831b4c3cb7acbabf2282154b9758b2",
@@ -26,7 +26,8 @@
       "1f2ffafe4222c094971631c631f9073be942d6b59c77321996abe216ed226557",
       "1426637a9cc1500ed4430b4175df93eaf8194fb6dd8e72076b70217240338824",
       "17eaa2419d1fd7320fc7ddc342e2f815b587e11a6524bd062279ebc3c356a3c1",
-      "60488786358765cc83b103f02e6448391d7a42bf245ff9c534df9943e39ba383"
+      "60488786358765cc83b103f02e6448391d7a42bf245ff9c534df9943e39ba383",
+      "5273e1ff3873a392f6b7dcd95c4b00f2d7765945308797e7561c7288d09f9fc0"
     ]
   },
   "production": {
